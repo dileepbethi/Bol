@@ -1,5 +1,5 @@
 services:
-  Bol:
+  bol:
     build: .
     ports:
       - "3000:3000"
