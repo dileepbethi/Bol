@@ -59,7 +59,7 @@ const api = (url, opts = {}) =>
 const LANGUAGES = [
   { id: 'en-IN', label: 'EN', full: 'English (India)', speechLang: 'en-IN' },
   { id: 'te-IN', label: 'తె', full: 'Telugu (తెలుగు)', speechLang: 'te-IN' },
-  { id: 'te-en', label: 'EN+తె', full: 'Tenglish (Mixed)', speechLang: 'te-IN' }
+  { id: 'te-en', label: 'EN+తె', full: 'Tenglish (Mixed)', speechLang: 'en-IN' }
 ];
 
 const SAMPLE_PHRASES = [

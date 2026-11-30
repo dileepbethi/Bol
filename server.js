@@ -7,7 +7,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const FIELDS = ['transcript', 'description', 'category', 'mealType', 'amount', 'eventDate', 'eventTime', 'recordedAt', 'language', 'completed', 'needsReview'];
+const FIELDS = [
+  'title',
+  'transcript',
+  'description',
+  'category',
+  'mealType',
+  'amount',
+  'eventDate',
+  'eventTime',
+  'recordedAt',
+  'language',
+  'completed',
+  'needsReview',
+  'pinned',
+  'archived',
+  'trashed',
+  'color',
+  'collaborators'
+];
 
 app.use(express.json({ limit: '100kb' }));
 
@@ -38,7 +56,10 @@ app.post('/api/memories', (req, res) => {
   const items = Array.isArray(req.body?.items) ? req.body.items : [];
   const valid = items
     .filter((it) => it && typeof it.description === 'string' && it.description.trim())
-    .map((it) => ({ id: String(it.id || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`), ...clean(it) }));
+    .map((it) => ({
+      id: String(it.id || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`),
+      ...clean(it)
+    }));
   if (valid.length === 0) return res.status(400).json({ error: 'No valid memory items provided' });
   const file = fileFor(req);
   write(file, [...valid, ...read(file)]);
@@ -48,7 +69,9 @@ app.post('/api/memories', (req, res) => {
 app.patch('/api/memories/:id', (req, res) => {
   const file = fileFor(req);
   let updated = null;
-  const next = read(file).map((m) => (m.id === req.params.id ? (updated = { ...m, ...clean(req.body), id: m.id }) : m));
+  const next = read(file).map((m) =>
+    m.id === req.params.id ? (updated = { ...m, ...clean(req.body), id: m.id }) : m
+  );
   if (!updated) return res.status(404).json({ error: 'Memory not found' });
   write(file, next);
   res.json({ memory: updated });
