@@ -26,6 +26,11 @@ export default function MemoryCard({
               {mem.category}
               {mem.mealType ? ` · ${mem.mealType}` : ''}
             </span>
+            {mem.needsReview && (
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600">
+                Check category
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1 opacity-80 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
@@ -92,7 +97,7 @@ export default function MemoryCard({
         className={`pt-2.5 border-t text-[11px] flex items-center justify-between gap-2 ${divider} ${muted}`}
       >
         <span>
-          {formatReadableDate(mem.eventDate)} · {mem.eventTime}
+          {formatReadableDate(mem.eventDate)} · {mem.eventTime || 'time not stated'}
         </span>
         <span className="font-mono-custom opacity-75">{formatTimestamp(mem.recordedAt)}</span>
       </div>

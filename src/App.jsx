@@ -22,15 +22,32 @@ import {
   addDays,
   formatReadableDate,
   playActivationBeep,
-  parseMemoriesFromSpeech
+  parseMemoriesFromSpeech,
+  pickBestTranscript
 } from './utils/parser.js';
 
 const THEME_KEY = 'Bol_theme_v1';
 
+// Each browser gets its own private memory file on the server (needed for a shared live link).
+const CLIENT_ID = (() => {
+  try {
+    let id = localStorage.getItem('bol_client_id');
+    if (!id) {
+      id = (crypto.randomUUID && crypto.randomUUID()) || `c${Date.now()}${Math.random().toString(36).slice(2)}`;
+      localStorage.setItem('bol_client_id', id);
+    }
+    return id;
+  } catch {
+    return 'anon';
+  }
+})();
+const api = (url, opts = {}) =>
+  fetch(url, { ...opts, headers: { ...(opts.headers || {}), 'x-client-id': CLIENT_ID } });
+
 const LANGUAGES = [
   { id: 'en-IN', label: 'EN', full: 'English', speechLang: 'en-IN' },
   { id: 'te-IN', label: 'తె', full: 'Telugu', speechLang: 'te-IN' },
-  { id: 'te-en', label: 'EN+తె', full: 'Mixed', speechLang: 'en-IN' }
+  { id: 'te-en', label: 'EN+తె', full: 'Mixed', speechLang: 'te-IN' }
 ];
 
 const SAMPLE_PHRASES = [
@@ -77,6 +94,8 @@ export default function App() {
   const recognitionRef = useRef(null);
   const transcriptBufferRef = useRef('');
   const callModeRef = useRef(false);
+  const callMutedRef = useRef(false);
+  const committedRef = useRef('');
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -86,8 +105,8 @@ export default function App() {
     async function loadInitial() {
       try {
         const [memRes, healthRes] = await Promise.all([
-          fetch('/api/memories'),
-          fetch('/api/health')
+          api('/api/memories'),
+          api('/api/health')
         ]);
         if (memRes.ok) {
           const data = await memRes.json();
@@ -136,7 +155,7 @@ export default function App() {
     const parsedItems = parseMemoriesFromSpeech(cleaned, selectedLanguage);
 
     try {
-      const res = await fetch('/api/memories', {
+      const res = await api('/api/memories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items: parsedItems })
@@ -158,7 +177,7 @@ export default function App() {
     }, 2000);
   }
 
-  function startSpeechSession(isCall) {
+  function startSpeechSession(isCall, keepText = false) {
     setSpeechError('');
     if (!speechSupported) {
       setSpeechError(
@@ -175,10 +194,13 @@ export default function App() {
       recognition.lang = langObj.speechLang;
       recognition.interimResults = true;
       recognition.continuous = isCall;
-      recognition.maxAlternatives = 1;
+      recognition.maxAlternatives = 3;
 
-      transcriptBufferRef.current = '';
-      setLiveTranscript('');
+      if (!keepText) {
+        transcriptBufferRef.current = '';
+        committedRef.current = '';
+        setLiveTranscript('');
+      }
       setStatus('Listening');
       playActivationBeep();
 
@@ -186,14 +208,16 @@ export default function App() {
         let interim = '';
         let finalStr = '';
         for (let i = 0; i < event.results.length; i++) {
-          const piece = event.results[i][0].transcript;
+          const piece = event.results[i].isFinal
+            ? pickBestTranscript(Array.from(event.results[i], (a) => a.transcript))
+            : event.results[i][0].transcript;
           if (event.results[i].isFinal) {
             finalStr += piece + ' ';
           } else {
             interim += piece;
           }
         }
-        const combined = (finalStr + interim).trim();
+        const combined = ((committedRef.current ? committedRef.current + ' ' : '') + finalStr + interim).trim();
         transcriptBufferRef.current = combined;
         setLiveTranscript(combined);
       };
@@ -213,6 +237,14 @@ export default function App() {
       };
 
       recognition.onend = () => {
+        if (callModeRef.current) {
+          // Chrome ends continuous sessions after silence; keep the call alive and keep the text.
+          if (!callMutedRef.current) {
+            committedRef.current = transcriptBufferRef.current;
+            try { recognition.start(); } catch { /* already running */ }
+          }
+          return;
+        }
         if (!callModeRef.current) {
           const finalCaptured = transcriptBufferRef.current.trim();
           if (finalCaptured) {
@@ -244,6 +276,7 @@ export default function App() {
 
   function openCallMode() {
     callModeRef.current = true;
+    callMutedRef.current = false;
     setCallMuted(false);
     setCallModeOpen(true);
     startSpeechSession(true);
@@ -252,9 +285,12 @@ export default function App() {
   function toggleCallMute() {
     if (!recognitionRef.current) return;
     if (callMuted) {
+      callMutedRef.current = false;
       setCallMuted(false);
-      startSpeechSession(true);
+      committedRef.current = transcriptBufferRef.current;
+      startSpeechSession(true, true);
     } else {
+      callMutedRef.current = true;
       setCallMuted(true);
       try {
         recognitionRef.current.stop();
@@ -299,7 +335,7 @@ export default function App() {
       prev.map((m) => (m.id === id ? { ...m, completed: nextCompleted } : m))
     );
     try {
-      await fetch(`/api/memories/${id}`, {
+      await api(`/api/memories/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ completed: nextCompleted })
@@ -312,7 +348,7 @@ export default function App() {
   async function deleteMemory(id) {
     setMemories((prev) => prev.filter((m) => m.id !== id));
     try {
-      await fetch(`/api/memories/${id}`, { method: 'DELETE' });
+      await api(`/api/memories/${id}`, { method: 'DELETE' });
     } catch {
       // Ignore
     }
@@ -327,7 +363,7 @@ export default function App() {
     const payload = { ...editingMemory };
     setEditingMemory(null);
     try {
-      await fetch(`/api/memories/${payload.id}`, {
+      await api(`/api/memories/${payload.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -341,7 +377,7 @@ export default function App() {
     setMemories([]);
     setConfirmClearAll(false);
     try {
-      await fetch('/api/memories', { method: 'DELETE' });
+      await api('/api/memories', { method: 'DELETE' });
     } catch {
       // Ignore
     }
@@ -590,7 +626,7 @@ export default function App() {
                         selectedLanguage === lang.id
                           ? darkMode
                             ? 'bg-zinc-700 text-white'
-                            : 'bg-white text-zinc-900 shadow-2xs'
+                            : 'bg-white text-zinc-900 shadow-sm'
                           : muted
                       }`}
                     >
