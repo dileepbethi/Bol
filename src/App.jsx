@@ -10,9 +10,14 @@ import {
   AlertCircle,
   SlidersHorizontal,
   Sparkles,
-  ChevronRight
+  ChevronRight,
+  Menu,
+  Pin,
+  Copy,
+  Check,
+  UserPlus
 } from 'lucide-react';
-import MemoryCard from './components/MemoryCard.jsx';
+import MemoryCard, { CARD_TINTS } from './components/MemoryCard.jsx';
 import CallModal from './components/CallModal.jsx';
 import {
   CATEGORIES,
@@ -26,14 +31,15 @@ import {
   pickBestTranscript
 } from './utils/parser.js';
 
-const THEME_KEY = 'Bol_theme_v1';
+const THEME_KEY = 'bol_theme_v1';
 
-// Each browser gets its own private memory file on the server (needed for a shared live link).
 const CLIENT_ID = (() => {
   try {
     let id = localStorage.getItem('bol_client_id');
     if (!id) {
-      id = (crypto.randomUUID && crypto.randomUUID()) || `c${Date.now()}${Math.random().toString(36).slice(2)}`;
+      id =
+        (crypto.randomUUID && crypto.randomUUID()) ||
+        `c_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       localStorage.setItem('bol_client_id', id);
     }
     return id;
@@ -41,13 +47,17 @@ const CLIENT_ID = (() => {
     return 'anon';
   }
 })();
+
 const api = (url, opts = {}) =>
-  fetch(url, { ...opts, headers: { ...(opts.headers || {}), 'x-client-id': CLIENT_ID } });
+  fetch(url, {
+    ...opts,
+    headers: { ...(opts.headers || {}), 'x-client-id': CLIENT_ID }
+  });
 
 const LANGUAGES = [
-  { id: 'en-IN', label: 'EN', full: 'English', speechLang: 'en-IN' },
-  { id: 'te-IN', label: 'తె', full: 'Telugu', speechLang: 'te-IN' },
-  { id: 'te-en', label: 'EN+తె', full: 'Mixed', speechLang: 'te-IN' }
+  { id: 'en-IN', label: 'EN', full: 'English (India)', speechLang: 'en-IN' },
+  { id: 'te-IN', label: 'తె', full: 'Telugu (తెలుగు)', speechLang: 'te-IN' },
+  { id: 'te-en', label: 'EN+తె', full: 'Tenglish (Mixed)', speechLang: 'te-IN' }
 ];
 
 const SAMPLE_PHRASES = [
@@ -69,8 +79,9 @@ export default function App() {
 
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [serverMode, setServerMode] = useState('local-parser');
+  const [serverMode, setServerMode] = useState('local-parser (no external AI, no keys)');
 
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('all');
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [dateFilter, setDateFilter] = useState('all');
@@ -80,7 +91,13 @@ export default function App() {
   const [selectedLanguage, setSelectedLanguage] = useState('en-IN');
   const [status, setStatus] = useState('Idle');
   const [liveTranscript, setLiveTranscript] = useState('');
+
+  // Keep-style typing composer (expands when typing or clicking Title/Color)
+  const [composerExpanded, setComposerExpanded] = useState(false);
+  const [noteTitle, setNoteTitle] = useState('');
   const [manualText, setManualText] = useState('');
+  const [noteColor, setNoteColor] = useState('default');
+  const [notePinned, setNotePinned] = useState(false);
   const [speechError, setSpeechError] = useState('');
 
   const [callModeOpen, setCallModeOpen] = useState(false);
@@ -89,13 +106,16 @@ export default function App() {
   const [showExamples, setShowExamples] = useState(false);
   const [wakeWordExperimental, setWakeWordExperimental] = useState(false);
   const [editingMemory, setEditingMemory] = useState(null);
+  const [sharingMemory, setSharingMemory] = useState(null);
+  const [collabInput, setCollabInput] = useState('');
+  const [copiedId, setCopiedId] = useState(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const recognitionRef = useRef(null);
-  const transcriptBufferRef = useRef('');
+  const finalBufferRef = useRef('');
+  const interimBufferRef = useRef('');
   const callModeRef = useRef(false);
   const callMutedRef = useRef(false);
-  const committedRef = useRef('');
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -114,7 +134,7 @@ export default function App() {
         }
         if (healthRes.ok) {
           const info = await healthRes.json();
-          setServerMode(info.aiMode || 'local-parser');
+          if (info.aiMode) setServerMode(info.aiMode);
         }
       } catch {
         setSpeechError('Could not reach backend API. Check that the server is running.');
@@ -129,12 +149,13 @@ export default function App() {
     try {
       localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
     } catch {
-      // Ignore storage failure
+      // Ignore
     }
   }, [darkMode]);
 
   useEffect(() => {
     return () => {
+      callModeRef.current = false;
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort();
@@ -145,14 +166,20 @@ export default function App() {
     };
   }, []);
 
-  async function processAndSaveText(text) {
+  async function processAndSaveText(text, meta = {}) {
     const cleaned = text.trim();
     if (!cleaned) {
       setStatus('Idle');
       return;
     }
     setStatus('Processing');
-    const parsedItems = parseMemoriesFromSpeech(cleaned, selectedLanguage);
+    const parsedItems = parseMemoriesFromSpeech(cleaned, selectedLanguage).map((item, idx) => ({
+      ...item,
+      title: idx === 0 && meta.title ? meta.title.trim() : '',
+      color: meta.color || 'default',
+      pinned: Boolean(meta.pinned),
+      collaborators: []
+    }));
 
     try {
       const res = await api('/api/memories', {
@@ -177,11 +204,11 @@ export default function App() {
     }, 2000);
   }
 
-  function startSpeechSession(isCall, keepText = false) {
+  function startSpeechSession(isCall, preserveBuffer = false) {
     setSpeechError('');
     if (!speechSupported) {
       setSpeechError(
-        'Browser speech recognition is unavailable here. Use the text box below to test extraction.'
+        'Browser speech recognition is unavailable here. Use Google Chrome or Microsoft Edge, or type a note below.'
       );
       if (isCall) setCallModeOpen(false);
       return;
@@ -193,60 +220,80 @@ export default function App() {
       const langObj = LANGUAGES.find((l) => l.id === selectedLanguage) || LANGUAGES[0];
       recognition.lang = langObj.speechLang;
       recognition.interimResults = true;
-      recognition.continuous = isCall;
+      recognition.continuous = true;
       recognition.maxAlternatives = 3;
 
-      if (!keepText) {
-        transcriptBufferRef.current = '';
-        committedRef.current = '';
+      if (!preserveBuffer) {
+        finalBufferRef.current = '';
         setLiveTranscript('');
+        playActivationBeep();
       }
+      interimBufferRef.current = '';
       setStatus('Listening');
-      playActivationBeep();
 
       recognition.onresult = (event) => {
-        let interim = '';
-        let finalStr = '';
-        for (let i = 0; i < event.results.length; i++) {
-          const piece = event.results[i].isFinal
-            ? pickBestTranscript(Array.from(event.results[i], (a) => a.transcript))
-            : event.results[i][0].transcript;
-          if (event.results[i].isFinal) {
-            finalStr += piece + ' ';
+        let newFinal = '';
+        let currentInterim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          if (res.isFinal) {
+            const alts = [];
+            for (let j = 0; j < res.length; j++) alts.push(res[j].transcript);
+            const best =
+              typeof pickBestTranscript === 'function'
+                ? pickBestTranscript(alts)
+                : alts[0];
+            newFinal += best + ' ';
           } else {
-            interim += piece;
+            currentInterim += res[0].transcript;
           }
         }
-        const combined = ((committedRef.current ? committedRef.current + ' ' : '') + finalStr + interim).trim();
-        transcriptBufferRef.current = combined;
-        setLiveTranscript(combined);
+        if (newFinal) {
+          finalBufferRef.current = (finalBufferRef.current + ' ' + newFinal).trim();
+        }
+        interimBufferRef.current = currentInterim.trim();
+        setLiveTranscript((finalBufferRef.current + ' ' + interimBufferRef.current).trim());
       };
 
       recognition.onerror = (event) => {
         const errCode = event.error || 'unknown';
         if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
           setSpeechError(
-            'Microphone access was denied. Enable permissions in your browser or type in the bar.'
+            'Microphone access was denied. Enable permissions in Chrome/Edge or type below.'
           );
+          callModeRef.current = false;
+          setCallModeOpen(false);
+        } else if (errCode === 'language-not-supported') {
+          setSpeechError('Telugu speech model unavailable here. Switch to EN or type below.');
         } else if (errCode === 'no-speech' && !callModeRef.current) {
           setSpeechError('No speech detected. Tap record and try speaking again.');
-        } else if (errCode !== 'aborted') {
-          setSpeechError(`Speech error (${errCode}). You can also type directly in the bar.`);
+        } else if (errCode !== 'aborted' && !callModeRef.current) {
+          setSpeechError(`Speech error (${errCode}). You can also type directly.`);
         }
         if (!callModeRef.current) setStatus('Idle');
       };
 
       recognition.onend = () => {
-        if (callModeRef.current) {
-          // Chrome ends continuous sessions after silence; keep the call alive and keep the text.
-          if (!callMutedRef.current) {
-            committedRef.current = transcriptBufferRef.current;
-            try { recognition.start(); } catch { /* already running */ }
+        if (callModeRef.current && !callMutedRef.current) {
+          if (interimBufferRef.current) {
+            finalBufferRef.current = (
+              finalBufferRef.current +
+              ' ' +
+              interimBufferRef.current
+            ).trim();
+            interimBufferRef.current = '';
           }
+          startSpeechSession(true, true);
           return;
         }
         if (!callModeRef.current) {
-          const finalCaptured = transcriptBufferRef.current.trim();
+          const finalCaptured = (
+            finalBufferRef.current +
+            ' ' +
+            interimBufferRef.current
+          ).trim();
+          finalBufferRef.current = '';
+          interimBufferRef.current = '';
           if (finalCaptured) {
             processAndSaveText(finalCaptured);
           } else {
@@ -271,7 +318,7 @@ export default function App() {
       return;
     }
     callModeRef.current = false;
-    startSpeechSession(false);
+    startSpeechSession(false, false);
   }
 
   function openCallMode() {
@@ -279,30 +326,41 @@ export default function App() {
     callMutedRef.current = false;
     setCallMuted(false);
     setCallModeOpen(true);
-    startSpeechSession(true);
+    startSpeechSession(true, false);
   }
 
   function toggleCallMute() {
-    if (!recognitionRef.current) return;
     if (callMuted) {
       callMutedRef.current = false;
       setCallMuted(false);
-      committedRef.current = transcriptBufferRef.current;
       startSpeechSession(true, true);
     } else {
       callMutedRef.current = true;
       setCallMuted(true);
-      try {
-        recognitionRef.current.stop();
-      } catch {
-        // Ignore
+      if (interimBufferRef.current) {
+        finalBufferRef.current = (
+          finalBufferRef.current +
+          ' ' +
+          interimBufferRef.current
+        ).trim();
+        interimBufferRef.current = '';
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
       }
     }
   }
 
   function hangUpCallMode() {
     callModeRef.current = false;
-    const captured = transcriptBufferRef.current.trim();
+    callMutedRef.current = false;
+    const captured = (finalBufferRef.current + ' ' + interimBufferRef.current).trim();
+    finalBufferRef.current = '';
+    interimBufferRef.current = '';
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -323,26 +381,90 @@ export default function App() {
     e.preventDefault();
     if (!manualText.trim()) return;
     setSpeechError('');
-    processAndSaveText(manualText);
+    processAndSaveText(manualText, {
+      title: noteTitle,
+      color: noteColor,
+      pinned: notePinned
+    });
     setManualText('');
+    setNoteTitle('');
+    setNoteColor('default');
+    setNotePinned(false);
+    setComposerExpanded(false);
   }
 
-  async function toggleTaskComplete(id) {
-    const target = memories.find((m) => m.id === id);
-    if (!target) return;
-    const nextCompleted = !target.completed;
-    setMemories((prev) =>
-      prev.map((m) => (m.id === id ? { ...m, completed: nextCompleted } : m))
-    );
+  async function patchMemory(id, updates) {
+    setMemories((prev) => prev.map((m) => (m.id === id ? { ...m, ...updates } : m)));
     try {
       await api(`/api/memories/${id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ completed: nextCompleted })
+        body: JSON.stringify(updates)
       });
     } catch {
       // Keep optimistic state
     }
+  }
+
+  function toggleTaskComplete(id) {
+    const target = memories.find((m) => m.id === id);
+    if (target) patchMemory(id, { completed: !target.completed });
+  }
+
+  function togglePin(id) {
+    const target = memories.find((m) => m.id === id);
+    if (target) patchMemory(id, { pinned: !target.pinned });
+  }
+
+  function changeCategory(id, category) {
+    patchMemory(id, { category, needsReview: false });
+  }
+
+  async function addCollaborator(e) {
+    e.preventDefault();
+    if (!sharingMemory || !collabInput.trim()) return;
+    const name = collabInput.trim();
+    const existing = Array.isArray(sharingMemory.collaborators)
+      ? sharingMemory.collaborators
+      : [];
+    if (!existing.includes(name)) {
+      const next = [...existing, name];
+      setSharingMemory({ ...sharingMemory, collaborators: next });
+      await patchMemory(sharingMemory.id, { collaborators: next });
+    }
+    setCollabInput('');
+  }
+
+  async function removeCollaborator(name) {
+    if (!sharingMemory) return;
+    const next = (sharingMemory.collaborators || []).filter((c) => c !== name);
+    setSharingMemory({ ...sharingMemory, collaborators: next });
+    await patchMemory(sharingMemory.id, { collaborators: next });
+  }
+
+  function copyShareText(mem) {
+    const lines = [
+      mem.title ? `*${mem.title}*` : null,
+      mem.description,
+      typeof mem.amount === 'number' ? `Amount: ₹${mem.amount}` : null,
+      `Category: ${mem.category}`,
+      `Date: ${formatReadableDate(mem.eventDate)}${mem.eventTime ? ` · ${mem.eventTime}` : ''}`
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(lines).catch(() => {});
+    } else {
+      const el = document.createElement('textarea');
+      el.value = lines;
+      document.body.appendChild(el);
+      el.select();
+      document.execCommand('copy');
+      document.body.removeChild(el);
+    }
+    setCopiedId(mem.id);
+    setTimeout(() => setCopiedId(null), 1800);
   }
 
   async function deleteMemory(id) {
@@ -357,20 +479,9 @@ export default function App() {
   async function saveEditedMemory(e) {
     e.preventDefault();
     if (!editingMemory) return;
-    setMemories((prev) =>
-      prev.map((m) => (m.id === editingMemory.id ? { ...editingMemory } : m))
-    );
-    const payload = { ...editingMemory };
+    const payload = { ...editingMemory, needsReview: false };
     setEditingMemory(null);
-    try {
-      await api(`/api/memories/${payload.id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-    } catch {
-      // Ignore
-    }
+    await patchMemory(payload.id, payload);
   }
 
   async function clearAllMemories() {
@@ -398,19 +509,33 @@ export default function App() {
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
-        const hay = `${m.description} ${m.transcript} ${m.category} ${m.mealType || ''}`.toLowerCase();
+        const collabs = Array.isArray(m.collaborators) ? m.collaborators.join(' ') : '';
+        const hay = `${m.title || ''} ${m.description} ${m.transcript} ${m.category} ${
+          m.mealType || ''
+        } ${collabs}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [memories, activeTab, categoryFilter, dateFilter, customDate, searchQuery, todayStr, tomorrowStr]);
 
+  const pinnedMemories = useMemo(
+    () => filteredMemories.filter((m) => m.pinned),
+    [filteredMemories]
+  );
+  const unpinnedMemories = useMemo(
+    () => filteredMemories.filter((m) => !m.pinned),
+    [filteredMemories]
+  );
+
   const counts = useMemo(() => {
     const todayCount = memories.filter((m) => m.eventDate === todayStr).length;
     const totalExpenses = memories
       .filter((m) => m.category === 'Expenses & Purchases' && typeof m.amount === 'number')
       .reduce((sum, m) => sum + m.amount, 0);
-    const openTasks = memories.filter((m) => m.category === 'Tasks & Reminders' && !m.completed).length;
+    const openTasks = memories.filter(
+      (m) => m.category === 'Tasks & Reminders' && !m.completed
+    ).length;
     const mealCount = memories.filter((m) => m.category === 'Food & Meals').length;
     return { todayCount, totalExpenses, openTasks, mealCount, all: memories.length };
   }, [memories, todayStr]);
@@ -431,6 +556,7 @@ export default function App() {
     day: 'numeric'
   });
 
+  // Original warm paper-and-ink palette
   const shellBg = darkMode ? 'bg-[#111113] text-[#F4F4F5]' : 'bg-[#FAF9F6] text-[#18181B]';
   const sidebarBg = darkMode ? 'bg-[#141416] border-[#27272A]' : 'bg-[#F4F2ED] border-[#E5E3DC]';
   const cardSurface = darkMode
@@ -447,14 +573,14 @@ export default function App() {
     { id: 'tasks', label: 'Tasks', count: counts.openTasks }
   ];
 
-  return (
-    <div className={`min-h-screen flex flex-col md:flex-row transition-colors duration-200 ${shellBg}`}>
-      <aside className={`hidden md:flex md:w-64 md:flex-col md:shrink-0 border-r p-5 justify-between ${sidebarBg}`}>
+  function SidebarContent({ onSelect }) {
+    return (
+      <>
         <div className="space-y-7">
           <div className="flex items-center justify-between">
             <div>
               <span className="text-base font-bold tracking-tight">Bol</span>
-              <p className={`text-[11px] mt-0.5 ${muted}`}>Voice Memory</p>
+              <p className={`text-[11px] mt-0.5 ${muted}`}>Voice &amp; Note Memory</p>
             </div>
             <button
               type="button"
@@ -478,6 +604,7 @@ export default function App() {
                   onClick={() => {
                     setActiveTab(item.id);
                     setCategoryFilter('All');
+                    if (onSelect) onSelect();
                   }}
                   className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
                     active
@@ -509,6 +636,7 @@ export default function App() {
                   onClick={() => {
                     setActiveTab('all');
                     setCategoryFilter(selected ? 'All' : cat);
+                    if (onSelect) onSelect();
                   }}
                   className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-[13px] transition-colors cursor-pointer ${
                     selected
@@ -561,11 +689,49 @@ export default function App() {
             </div>
           )}
         </div>
+      </>
+    );
+  }
+
+  return (
+    <div className={`min-h-screen flex flex-col md:flex-row transition-colors duration-200 ${shellBg}`}>
+      <aside className={`hidden md:flex md:w-64 md:flex-col md:shrink-0 border-r p-5 justify-between ${sidebarBg}`}>
+        <SidebarContent />
       </aside>
+
+      {mobileMenuOpen && (
+        <div className="md:hidden fixed inset-0 z-50 flex">
+          <div
+            className="fixed inset-0 bg-black/40 backdrop-blur-xs"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+          <aside className={`relative z-10 w-72 max-w-[82vw] h-full border-r p-5 flex flex-col justify-between overflow-y-auto ${sidebarBg}`}>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Close menu"
+              className={`self-end p-1.5 rounded-lg mb-2 ${muted}`}
+            >
+              <X className="w-5 h-5" />
+            </button>
+            <SidebarContent onSelect={() => setMobileMenuOpen(false)} />
+          </aside>
+        </div>
+      )}
 
       <div className="flex-1 min-w-0 flex flex-col">
         <header className={`md:hidden flex items-center justify-between px-4 py-3 border-b ${divider}`}>
-          <span className="text-base font-bold tracking-tight">Bol</span>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open navigation menu"
+              className={`p-1.5 rounded-lg ${darkMode ? 'hover:bg-zinc-800' : 'hover:bg-black/5'}`}
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <span className="text-base font-bold tracking-tight">Bol</span>
+          </div>
           <button
             type="button"
             onClick={() => setDarkMode((d) => !d)}
@@ -658,14 +824,16 @@ export default function App() {
                     : 'bg-amber-50/80 border-amber-200 text-amber-900'
                 }`}
               >
-                <strong>Wake-Word (&quot;Hey Echo&quot;) — Experimental:</strong> Always-on wake
-                words require an on-device engine (e.g. Porcupine). For privacy in public, use{' '}
-                <strong>Call Bol</strong> below to speak discreetly like calling a friend.
+                <strong>Wake-Word (&quot;Hey Bol&quot;) — Experimental:</strong> Always-on wake
+                words require an on-device engine (e.g. Porcupine). Use <strong>Call Bol</strong>{' '}
+                below to speak discreetly like calling a friend, or type directly when in quiet
+                places.
               </div>
             )}
 
+            {/* Hybrid Voice + Keep-style Expandable Note Bar */}
             <div className={`rounded-2xl border p-3 sm:p-4 space-y-3 ${cardSurface}`}>
-              <div className="flex items-center gap-2.5 sm:gap-3">
+              <div className="flex items-start gap-2.5 sm:gap-3">
                 <button
                   type="button"
                   onClick={handleRecordClick}
@@ -690,13 +858,13 @@ export default function App() {
                 </button>
 
                 {status === 'Listening' && !callModeOpen ? (
-                  <div className="flex-1 flex items-center justify-between gap-3 px-2">
+                  <div className="flex-1 flex items-center justify-between gap-3 px-2 py-1 min-w-0">
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-rose-500 uppercase tracking-wider">
-                        Listening…
+                        Listening (tap stop to save)…
                       </p>
                       <p className="text-sm truncate mt-0.5">
-                        {liveTranscript || 'Speak naturally in English or Telugu'}
+                        {liveTranscript || 'Speak naturally in English, Telugu, or Tenglish'}
                       </p>
                     </div>
                     <div className="flex items-center gap-1 h-6 shrink-0" aria-hidden="true">
@@ -710,29 +878,78 @@ export default function App() {
                     </div>
                   </div>
                 ) : (
-                  <form onSubmit={handleManualSubmit} className="flex-1 flex items-center gap-2">
-                    <label htmlFor="manual-input" className="sr-only">
-                      Speak or type a memory
-                    </label>
-                    <input
-                      id="manual-input"
-                      type="text"
-                      value={manualText}
-                      onChange={(e) => setManualText(e.target.value)}
-                      placeholder="Tap mic, Call Bol, or type a thought…"
-                      className="flex-1 min-w-0 bg-transparent text-sm sm:text-[15px] placeholder:text-zinc-400 focus:outline-none py-2"
-                    />
-                    {manualText.trim() && (
-                      <button
-                        type="submit"
-                        className={`shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                          darkMode
-                            ? 'bg-zinc-100 text-zinc-900 hover:bg-white'
-                            : 'bg-zinc-900 text-white hover:bg-zinc-800'
-                        }`}
-                      >
-                        Save
-                      </button>
+                  <form onSubmit={handleManualSubmit} className="flex-1 min-w-0 space-y-2">
+                    {composerExpanded && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={noteTitle}
+                          onChange={(e) => setNoteTitle(e.target.value)}
+                          placeholder="Title (optional)…"
+                          className="flex-1 min-w-0 bg-transparent text-sm font-semibold placeholder:text-zinc-400 focus:outline-none py-1"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setNotePinned((p) => !p)}
+                          title={notePinned ? 'Unpin' : 'Pin note'}
+                          className={`p-1.5 rounded-lg cursor-pointer ${
+                            notePinned ? 'text-amber-500' : muted
+                          }`}
+                        >
+                          <Pin className={`w-4 h-4 ${notePinned ? 'fill-current' : ''}`} />
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="manual-input"
+                        type="text"
+                        value={manualText}
+                        onFocus={() => setComposerExpanded(true)}
+                        onChange={(e) => setManualText(e.target.value)}
+                        placeholder="Tap mic, Call Bol, or type a note…"
+                        className="flex-1 min-w-0 bg-transparent text-sm sm:text-[15px] placeholder:text-zinc-400 focus:outline-none py-2"
+                      />
+                      {manualText.trim() && (
+                        <button
+                          type="submit"
+                          className={`shrink-0 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                            darkMode
+                              ? 'bg-zinc-100 text-zinc-900 hover:bg-white'
+                              : 'bg-zinc-900 text-white hover:bg-zinc-800'
+                          }`}
+                        >
+                          Save
+                        </button>
+                      )}
+                    </div>
+
+                    {composerExpanded && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <div className="flex items-center gap-1.5">
+                          {Object.entries(CARD_TINTS).map(([key, cfg]) => (
+                            <button
+                              key={key}
+                              type="button"
+                              onClick={() => setNoteColor(key)}
+                              aria-label={`Set card color ${key}`}
+                              className={`w-4 h-4 rounded-full border ${cfg.swatch} ${
+                                noteColor === key
+                                  ? 'ring-2 ring-offset-1 ring-zinc-500'
+                                  : 'border-black/15'
+                              } cursor-pointer`}
+                            />
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setComposerExpanded(false)}
+                          className={`text-xs cursor-pointer ${muted}`}
+                        >
+                          Close
+                        </button>
+                      </div>
                     )}
                   </form>
                 )}
@@ -759,7 +976,7 @@ export default function App() {
                       : status === 'Processing'
                       ? 'Organizing…'
                       : status === 'Listening'
-                      ? 'Recording active'
+                      ? 'Recording active — tap stop when done'
                       : `${counts.todayCount} ${counts.todayCount === 1 ? 'memory' : 'memories'} today`}
                   </span>
                 </div>
@@ -814,7 +1031,7 @@ export default function App() {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search notes, meals, expenses…"
+                  placeholder="Search notes, meals, expenses, collaborators…"
                   className="w-full bg-transparent text-sm focus:outline-none placeholder:text-zinc-400"
                 />
                 {searchQuery && (
@@ -871,7 +1088,7 @@ export default function App() {
             ) : filteredMemories.length === 0 ? (
               <div className={`rounded-2xl border p-12 text-center ${cardSurface}`}>
                 <p className={`text-sm ${muted}`}>
-                  Nothing here yet. Tap the record button or Call Bol above to capture a memory.
+                  Nothing here yet. Tap the record button, Call Bol, or type a note above.
                 </p>
               </div>
             ) : activeTab === 'timeline' ? (
@@ -888,10 +1105,12 @@ export default function App() {
                           key={mem.id}
                           mem={mem}
                           darkMode={darkMode}
-                          cardSurface={cardSurface}
                           muted={muted}
                           divider={divider}
                           onToggleTask={toggleTaskComplete}
+                          onTogglePin={togglePin}
+                          onChangeCategory={changeCategory}
+                          onShare={setSharingMemory}
                           onEdit={setEditingMemory}
                           onDelete={deleteMemory}
                         />
@@ -901,20 +1120,58 @@ export default function App() {
                 ))}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {filteredMemories.map((mem) => (
-                  <MemoryCard
-                    key={mem.id}
-                    mem={mem}
-                    darkMode={darkMode}
-                    cardSurface={cardSurface}
-                    muted={muted}
-                    divider={divider}
-                    onToggleTask={toggleTaskComplete}
-                    onEdit={setEditingMemory}
-                    onDelete={deleteMemory}
-                  />
-                ))}
+              <div className="space-y-6">
+                {pinnedMemories.length > 0 && (
+                  <div className="space-y-2.5">
+                    <p className={`text-[11px] font-semibold uppercase tracking-wider ${muted}`}>
+                      Pinned
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      {pinnedMemories.map((mem) => (
+                        <MemoryCard
+                          key={mem.id}
+                          mem={mem}
+                          darkMode={darkMode}
+                          muted={muted}
+                          divider={divider}
+                          onToggleTask={toggleTaskComplete}
+                          onTogglePin={togglePin}
+                          onChangeCategory={changeCategory}
+                          onShare={setSharingMemory}
+                          onEdit={setEditingMemory}
+                          onDelete={deleteMemory}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {unpinnedMemories.length > 0 && (
+                  <div className="space-y-2.5">
+                    {pinnedMemories.length > 0 && (
+                      <p className={`text-[11px] font-semibold uppercase tracking-wider ${muted}`}>
+                        Others
+                      </p>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                      {unpinnedMemories.map((mem) => (
+                        <MemoryCard
+                          key={mem.id}
+                          mem={mem}
+                          darkMode={darkMode}
+                          muted={muted}
+                          divider={divider}
+                          onToggleTask={toggleTaskComplete}
+                          onTogglePin={togglePin}
+                          onChangeCategory={changeCategory}
+                          onShare={setSharingMemory}
+                          onEdit={setEditingMemory}
+                          onDelete={deleteMemory}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </section>
@@ -929,6 +1186,101 @@ export default function App() {
         onHangUp={hangUpCallMode}
       />
 
+      {/* Collaborate & Share Modal */}
+      {sharingMemory && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+          <div className={`w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border p-6 space-y-4 shadow-xl ${cardSurface}`}>
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">Collaborate &amp; Share</h2>
+              <button
+                type="button"
+                onClick={() => setSharingMemory(null)}
+                className={`p-1 rounded-lg ${muted} cursor-pointer`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={addCollaborator} className="flex gap-2">
+              <input
+                type="text"
+                value={collabInput}
+                onChange={(e) => setCollabInput(e.target.value)}
+                placeholder="Add collaborator name or email (e.g. Deepika)…"
+                className={`flex-1 min-w-0 rounded-xl border px-3 py-2 text-sm focus:outline-none ${
+                  darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
+                }`}
+              />
+              <button
+                type="submit"
+                className={`inline-flex items-center gap-1 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer ${
+                  darkMode ? 'bg-zinc-100 text-zinc-900' : 'bg-zinc-900 text-white'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                Add
+              </button>
+            </form>
+
+            {Array.isArray(sharingMemory.collaborators) && sharingMemory.collaborators.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {sharingMemory.collaborators.map((person) => (
+                  <span
+                    key={person}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs ${
+                      darkMode ? 'bg-zinc-800 text-zinc-200' : 'bg-[#F4F2ED] text-zinc-800'
+                    }`}
+                  >
+                    {person}
+                    <button
+                      type="button"
+                      onClick={() => removeCollaborator(person)}
+                      aria-label={`Remove ${person}`}
+                      className="hover:text-rose-500 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className={`pt-3 border-t flex items-center justify-between ${divider}`}>
+              <button
+                type="button"
+                onClick={() => copyShareText(sharingMemory)}
+                className={`inline-flex items-center gap-1.5 text-xs font-medium px-3 py-2 rounded-lg border cursor-pointer ${
+                  darkMode ? 'border-zinc-700 hover:bg-zinc-800' : 'border-[#E6E4DD] hover:bg-[#F4F2ED]'
+                }`}
+              >
+                {copiedId === sharingMemory.id ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-500" />
+                    Copied for WhatsApp / Chat
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    Copy formatted note
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSharingMemory(null)}
+                className={`text-xs font-semibold px-4 py-2 rounded-lg cursor-pointer ${
+                  darkMode ? 'bg-zinc-100 text-zinc-900' : 'bg-zinc-900 text-white'
+                }`}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Modal */}
       {editingMemory && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
@@ -948,6 +1300,20 @@ export default function App() {
 
             <div className="space-y-3">
               <div>
+                <label className={`block text-xs font-medium mb-1 ${muted}`}>Title (optional)</label>
+                <input
+                  type="text"
+                  value={editingMemory.title || ''}
+                  onChange={(e) =>
+                    setEditingMemory({ ...editingMemory, title: e.target.value })
+                  }
+                  className={`w-full rounded-xl border px-3 py-2 text-sm focus:outline-none ${
+                    darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
+                  }`}
+                />
+              </div>
+
+              <div>
                 <label className={`block text-xs font-medium mb-1 ${muted}`}>Note</label>
                 <textarea
                   rows={2}
@@ -959,6 +1325,23 @@ export default function App() {
                     darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
                   }`}
                 />
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className={`text-xs ${muted}`}>Color:</span>
+                {Object.entries(CARD_TINTS).map(([key, cfg]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setEditingMemory({ ...editingMemory, color: key })}
+                    aria-label={`Set color ${key}`}
+                    className={`w-4 h-4 rounded-full border ${cfg.swatch} ${
+                      (editingMemory.color || 'default') === key
+                        ? 'ring-2 ring-offset-1 ring-zinc-500'
+                        : 'border-black/15'
+                    } cursor-pointer`}
+                  />
+                ))}
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -1000,8 +1383,8 @@ export default function App() {
                 <div>
                   <label className={`block text-xs font-medium mb-1 ${muted}`}>Event Time</label>
                   <input
-                    type="text"
-                    value={editingMemory.eventTime}
+                    type="time"
+                    value={editingMemory.eventTime || ''}
                     onChange={(e) =>
                       setEditingMemory({ ...editingMemory, eventTime: e.target.value })
                     }
