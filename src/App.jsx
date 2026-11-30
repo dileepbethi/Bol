@@ -15,7 +15,8 @@ import {
   Pin,
   Copy,
   Check,
-  UserPlus
+  UserPlus,
+  Plus
 } from 'lucide-react';
 import MemoryCard, { CARD_TINTS } from './components/MemoryCard.jsx';
 import CallModal from './components/CallModal.jsx';
@@ -32,6 +33,7 @@ import {
 } from './utils/parser.js';
 
 const THEME_KEY = 'bol_theme_v1';
+const LABELS_KEY = 'bol_custom_labels_v1';
 
 const CLIENT_ID = (() => {
   try {
@@ -77,12 +79,24 @@ export default function App() {
     }
   });
 
+  const [customLabels, setCustomLabels] = useState(() => {
+    try {
+      const saved = localStorage.getItem(LABELS_KEY);
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [newLabelName, setNewLabelName] = useState('');
+  const [addingLabel, setAddingLabel] = useState(false);
+
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [serverMode, setServerMode] = useState('local-parser (no external AI, no keys)');
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState('all');
+  const [activeTab, setActiveTab] = useState('all'); // all | timeline | meals | expenses | tasks | archive | bin
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [dateFilter, setDateFilter] = useState('all');
   const [customDate, setCustomDate] = useState('');
@@ -92,7 +106,6 @@ export default function App() {
   const [status, setStatus] = useState('Idle');
   const [liveTranscript, setLiveTranscript] = useState('');
 
-  // Keep-style typing composer (expands when typing or clicking Title/Color)
   const [composerExpanded, setComposerExpanded] = useState(false);
   const [noteTitle, setNoteTitle] = useState('');
   const [manualText, setManualText] = useState('');
@@ -116,6 +129,11 @@ export default function App() {
   const interimBufferRef = useRef('');
   const callModeRef = useRef(false);
   const callMutedRef = useRef(false);
+
+  const allCategories = useMemo(
+    () => [...CATEGORIES, ...customLabels],
+    [customLabels]
+  );
 
   const speechSupported =
     typeof window !== 'undefined' &&
@@ -154,6 +172,14 @@ export default function App() {
   }, [darkMode]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(LABELS_KEY, JSON.stringify(customLabels));
+    } catch {
+      // Ignore
+    }
+  }, [customLabels]);
+
+  useEffect(() => {
     return () => {
       callModeRef.current = false;
       if (recognitionRef.current) {
@@ -165,6 +191,22 @@ export default function App() {
       }
     };
   }, []);
+
+  function handleAddLabel(e) {
+    e.preventDefault();
+    const trimmed = newLabelName.trim();
+    if (!trimmed) return;
+    if (!allCategories.some((c) => c.toLowerCase() === trimmed.toLowerCase())) {
+      setCustomLabels((prev) => [...prev, trimmed]);
+    }
+    setNewLabelName('');
+    setAddingLabel(false);
+  }
+
+  function removeCustomLabel(label) {
+    setCustomLabels((prev) => prev.filter((l) => l !== label));
+    if (categoryFilter === label) setCategoryFilter('All');
+  }
 
   async function processAndSaveText(text, meta = {}) {
     const cleaned = text.trim();
@@ -178,6 +220,8 @@ export default function App() {
       title: idx === 0 && meta.title ? meta.title.trim() : '',
       color: meta.color || 'default',
       pinned: Boolean(meta.pinned),
+      archived: false,
+      trashed: false,
       collaborators: []
     }));
 
@@ -416,6 +460,15 @@ export default function App() {
     if (target) patchMemory(id, { pinned: !target.pinned });
   }
 
+  function toggleArchive(id) {
+    const target = memories.find((m) => m.id === id);
+    if (target) patchMemory(id, { archived: !target.archived, pinned: false });
+  }
+
+  function restoreFromBin(id) {
+    patchMemory(id, { trashed: false, archived: false });
+  }
+
   function changeCategory(id, category) {
     patchMemory(id, { category, needsReview: false });
   }
@@ -468,11 +521,32 @@ export default function App() {
   }
 
   async function deleteMemory(id) {
+    const target = memories.find((m) => m.id === id);
+    if (!target) return;
+
+    // First delete moves to Bin; deleting inside Bin removes permanently
+    if (!target.trashed) {
+      await patchMemory(id, { trashed: true, pinned: false });
+      return;
+    }
+
     setMemories((prev) => prev.filter((m) => m.id !== id));
     try {
       await api(`/api/memories/${id}`, { method: 'DELETE' });
     } catch {
       // Ignore
+    }
+  }
+
+  async function emptyBin() {
+    const trashedIds = memories.filter((m) => m.trashed).map((m) => m.id);
+    setMemories((prev) => prev.filter((m) => !m.trashed));
+    for (const id of trashedIds) {
+      try {
+        await api(`/api/memories/${id}`, { method: 'DELETE' });
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -499,6 +573,14 @@ export default function App() {
 
   const filteredMemories = useMemo(() => {
     return memories.filter((m) => {
+      if (activeTab === 'bin') {
+        if (!m.trashed) return false;
+      } else if (activeTab === 'archive') {
+        if (!m.archived || m.trashed) return false;
+      } else {
+        if (m.archived || m.trashed) return false;
+      }
+
       if (activeTab === 'meals' && m.category !== 'Food & Meals') return false;
       if (activeTab === 'expenses' && m.category !== 'Expenses & Purchases') return false;
       if (activeTab === 'tasks' && m.category !== 'Tasks & Reminders') return false;
@@ -529,15 +611,26 @@ export default function App() {
   );
 
   const counts = useMemo(() => {
-    const todayCount = memories.filter((m) => m.eventDate === todayStr).length;
-    const totalExpenses = memories
+    const active = memories.filter((m) => !m.archived && !m.trashed);
+    const todayCount = active.filter((m) => m.eventDate === todayStr).length;
+    const totalExpenses = active
       .filter((m) => m.category === 'Expenses & Purchases' && typeof m.amount === 'number')
       .reduce((sum, m) => sum + m.amount, 0);
-    const openTasks = memories.filter(
+    const openTasks = active.filter(
       (m) => m.category === 'Tasks & Reminders' && !m.completed
     ).length;
-    const mealCount = memories.filter((m) => m.category === 'Food & Meals').length;
-    return { todayCount, totalExpenses, openTasks, mealCount, all: memories.length };
+    const mealCount = active.filter((m) => m.category === 'Food & Meals').length;
+    const archiveCount = memories.filter((m) => m.archived && !m.trashed).length;
+    const binCount = memories.filter((m) => m.trashed).length;
+    return {
+      todayCount,
+      totalExpenses,
+      openTasks,
+      mealCount,
+      archiveCount,
+      binCount,
+      all: active.length
+    };
   }, [memories, todayStr]);
 
   const timelineGroups = useMemo(() => {
@@ -556,7 +649,6 @@ export default function App() {
     day: 'numeric'
   });
 
-  // Original warm paper-and-ink palette
   const shellBg = darkMode ? 'bg-[#111113] text-[#F4F4F5]' : 'bg-[#FAF9F6] text-[#18181B]';
   const sidebarBg = darkMode ? 'bg-[#141416] border-[#27272A]' : 'bg-[#F4F2ED] border-[#E5E3DC]';
   const cardSurface = darkMode
@@ -570,13 +662,15 @@ export default function App() {
     { id: 'timeline', label: 'Daily Timeline', count: null },
     { id: 'meals', label: 'Food & Meals', count: counts.mealCount },
     { id: 'expenses', label: 'Expenses', count: `₹${counts.totalExpenses.toLocaleString()}` },
-    { id: 'tasks', label: 'Tasks', count: counts.openTasks }
+    { id: 'tasks', label: 'Tasks', count: counts.openTasks },
+    { id: 'archive', label: 'Archive', count: counts.archiveCount },
+    { id: 'bin', label: 'Bin', count: counts.binCount }
   ];
 
   function SidebarContent({ onSelect }) {
     return (
       <>
-        <div className="space-y-7">
+        <div className="space-y-6">
           <div className="flex items-center justify-between">
             <div>
               <span className="text-base font-bold tracking-tight">Bol</span>
@@ -624,31 +718,82 @@ export default function App() {
           </nav>
 
           <div className="space-y-1.5">
-            <p className={`px-3 text-[11px] font-semibold uppercase tracking-wider ${muted}`}>
-              Categories
-            </p>
-            {CATEGORIES.map((cat) => {
-              const selected = categoryFilter === cat;
-              return (
+            <div className="flex items-center justify-between px-3">
+              <p className={`text-[11px] font-semibold uppercase tracking-wider ${muted}`}>
+                Labels
+              </p>
+              <button
+                type="button"
+                onClick={() => setAddingLabel((v) => !v)}
+                aria-label="Create new label"
+                title="New label"
+                className={`p-0.5 rounded hover:text-current cursor-pointer ${muted}`}
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {addingLabel && (
+              <form onSubmit={handleAddLabel} className="px-2 pb-1 flex gap-1.5">
+                <input
+                  type="text"
+                  value={newLabelName}
+                  onChange={(e) => setNewLabelName(e.target.value)}
+                  placeholder="New label…"
+                  autoFocus
+                  className={`flex-1 min-w-0 rounded-lg border px-2.5 py-1 text-xs focus:outline-none ${
+                    darkMode ? 'bg-zinc-900 border-zinc-700' : 'bg-white border-[#E6E4DD]'
+                  }`}
+                />
                 <button
-                  key={cat}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab('all');
-                    setCategoryFilter(selected ? 'All' : cat);
-                    if (onSelect) onSelect();
-                  }}
-                  className={`w-full flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-[13px] transition-colors cursor-pointer ${
-                    selected
-                      ? darkMode
-                        ? 'bg-zinc-800 text-white font-medium'
-                        : 'bg-white text-zinc-900 font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)]'
-                      : `${muted} hover:text-current`
+                  type="submit"
+                  className={`px-2 py-1 rounded-lg text-xs font-semibold cursor-pointer ${
+                    darkMode ? 'bg-zinc-100 text-zinc-900' : 'bg-zinc-900 text-white'
                   }`}
                 >
-                  <span className={`w-2 h-2 rounded-full shrink-0 ${CATEGORY_DOT[cat]}`} />
-                  <span className="truncate">{cat}</span>
+                  Add
                 </button>
+              </form>
+            )}
+
+            {allCategories.map((cat) => {
+              const selected = categoryFilter === cat;
+              const isCustom = customLabels.includes(cat);
+              return (
+                <div key={cat} className="flex items-center group">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('all');
+                      setCategoryFilter(selected ? 'All' : cat);
+                      if (onSelect) onSelect();
+                    }}
+                    className={`flex-1 min-w-0 flex items-center gap-2.5 px-3 py-1.5 rounded-lg text-[13px] transition-colors cursor-pointer ${
+                      selected
+                        ? darkMode
+                          ? 'bg-zinc-800 text-white font-medium'
+                          : 'bg-white text-zinc-900 font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)]'
+                        : `${muted} hover:text-current`
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        CATEGORY_DOT[cat] || 'bg-indigo-400'
+                      }`}
+                    />
+                    <span className="truncate">{cat}</span>
+                  </button>
+                  {isCustom && (
+                    <button
+                      type="button"
+                      onClick={() => removeCustomLabel(cat)}
+                      aria-label={`Delete label ${cat}`}
+                      className={`p-1 opacity-70 hover:text-rose-500 cursor-pointer ${muted}`}
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -831,7 +976,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Hybrid Voice + Keep-style Expandable Note Bar */}
             <div className={`rounded-2xl border p-3 sm:p-4 space-y-3 ${cardSurface}`}>
               <div className="flex items-start gap-2.5 sm:gap-3">
                 <button
@@ -1079,6 +1223,16 @@ export default function App() {
                   className={`rounded-xl border px-3 py-1.5 text-xs ${cardSurface}`}
                 />
               )}
+
+              {activeTab === 'bin' && filteredMemories.length > 0 && (
+                <button
+                  type="button"
+                  onClick={emptyBin}
+                  className="text-xs font-semibold px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white cursor-pointer"
+                >
+                  Empty Bin
+                </button>
+              )}
             </div>
 
             {loading ? (
@@ -1088,7 +1242,11 @@ export default function App() {
             ) : filteredMemories.length === 0 ? (
               <div className={`rounded-2xl border p-12 text-center ${cardSurface}`}>
                 <p className={`text-sm ${muted}`}>
-                  Nothing here yet. Tap the record button, Call Bol, or type a note above.
+                  {activeTab === 'archive'
+                    ? 'No archived notes yet.'
+                    : activeTab === 'bin'
+                    ? 'Bin is empty.'
+                    : 'Nothing here yet. Tap the record button, Call Bol, or type a note above.'}
                 </p>
               </div>
             ) : activeTab === 'timeline' ? (
@@ -1104,6 +1262,7 @@ export default function App() {
                         <MemoryCard
                           key={mem.id}
                           mem={mem}
+                          allCategories={allCategories}
                           darkMode={darkMode}
                           muted={muted}
                           divider={divider}
@@ -1111,6 +1270,8 @@ export default function App() {
                           onTogglePin={togglePin}
                           onChangeCategory={changeCategory}
                           onShare={setSharingMemory}
+                          onArchive={toggleArchive}
+                          onRestore={restoreFromBin}
                           onEdit={setEditingMemory}
                           onDelete={deleteMemory}
                         />
@@ -1131,6 +1292,7 @@ export default function App() {
                         <MemoryCard
                           key={mem.id}
                           mem={mem}
+                          allCategories={allCategories}
                           darkMode={darkMode}
                           muted={muted}
                           divider={divider}
@@ -1138,6 +1300,8 @@ export default function App() {
                           onTogglePin={togglePin}
                           onChangeCategory={changeCategory}
                           onShare={setSharingMemory}
+                          onArchive={toggleArchive}
+                          onRestore={restoreFromBin}
                           onEdit={setEditingMemory}
                           onDelete={deleteMemory}
                         />
@@ -1158,6 +1322,7 @@ export default function App() {
                         <MemoryCard
                           key={mem.id}
                           mem={mem}
+                          allCategories={allCategories}
                           darkMode={darkMode}
                           muted={muted}
                           divider={divider}
@@ -1165,6 +1330,8 @@ export default function App() {
                           onTogglePin={togglePin}
                           onChangeCategory={changeCategory}
                           onShare={setSharingMemory}
+                          onArchive={toggleArchive}
+                          onRestore={restoreFromBin}
                           onEdit={setEditingMemory}
                           onDelete={deleteMemory}
                         />
@@ -1186,7 +1353,6 @@ export default function App() {
         onHangUp={hangUpCallMode}
       />
 
-      {/* Collaborate & Share Modal */}
       {sharingMemory && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className={`w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border p-6 space-y-4 shadow-xl ${cardSurface}`}>
@@ -1280,7 +1446,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Edit Modal */}
       {editingMemory && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
@@ -1346,7 +1511,7 @@ export default function App() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className={`block text-xs font-medium mb-1 ${muted}`}>Category</label>
+                  <label className={`block text-xs font-medium mb-1 ${muted}`}>Category / Label</label>
                   <select
                     value={editingMemory.category}
                     onChange={(e) =>
@@ -1356,7 +1521,7 @@ export default function App() {
                       darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
                     }`}
                   >
-                    {CATEGORIES.map((c) => (
+                    {allCategories.map((c) => (
                       <option key={c} value={c}>
                         {c}
                       </option>

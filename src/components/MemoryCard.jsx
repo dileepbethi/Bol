@@ -6,10 +6,12 @@ import {
   Pin,
   AlertTriangle,
   Share2,
-  Users
+  Users,
+  Archive,
+  ArchiveRestore,
+  RotateCcw
 } from 'lucide-react';
 import {
-  CATEGORIES,
   CATEGORY_DOT,
   formatReadableDate,
   formatTimestamp
@@ -50,6 +52,7 @@ export const CARD_TINTS = {
 
 export default function MemoryCard({
   mem,
+  allCategories,
   darkMode,
   muted,
   divider,
@@ -57,10 +60,12 @@ export default function MemoryCard({
   onTogglePin,
   onChangeCategory,
   onShare,
+  onArchive,
+  onRestore,
   onEdit,
   onDelete
 }) {
-  const dot = CATEGORY_DOT[mem.category] || 'bg-zinc-400';
+  const dot = CATEGORY_DOT[mem.category] || 'bg-indigo-400';
   const tint = CARD_TINTS[mem.color || 'default'] || CARD_TINTS.default;
   const surface = darkMode ? tint.dark : tint.light;
 
@@ -78,7 +83,7 @@ export default function MemoryCard({
               onChange={(e) => onChangeCategory(mem.id, e.target.value)}
               className={`text-[11px] font-medium bg-transparent focus:outline-none cursor-pointer truncate ${muted}`}
             >
-              {CATEGORIES.map((c) => (
+              {allCategories.map((c) => (
                 <option
                   key={c}
                   value={c}
@@ -94,54 +99,101 @@ export default function MemoryCard({
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => onTogglePin(mem.id)}
-              aria-label={mem.pinned ? 'Unpin memory' : 'Pin memory'}
-              title={mem.pinned ? 'Unpin' : 'Pin to top'}
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                mem.pinned
-                  ? 'text-amber-500'
-                  : darkMode
-                  ? 'hover:bg-zinc-800 text-zinc-400'
-                  : 'hover:bg-black/5 text-zinc-500'
-              }`}
-            >
-              <Pin className={`w-3.5 h-3.5 ${mem.pinned ? 'fill-current' : ''}`} />
-            </button>
-            <button
-              type="button"
-              onClick={() => onShare(mem)}
-              aria-label="Collaborate or share"
-              title="Share / Collaborate"
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                darkMode ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-black/5 text-zinc-500'
-              }`}
-            >
-              <Share2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onEdit(mem)}
-              aria-label="Edit memory"
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                darkMode ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-black/5 text-zinc-500'
-              }`}
-            >
-              <Pencil className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onDelete(mem.id)}
-              aria-label="Delete memory"
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                darkMode
-                  ? 'hover:bg-rose-950/50 text-zinc-400 hover:text-rose-400'
-                  : 'hover:bg-rose-50 text-zinc-500 hover:text-rose-600'
-              }`}
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            {mem.trashed ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onRestore(mem.id)}
+                  aria-label="Restore note"
+                  title="Restore"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode ? 'hover:bg-zinc-800 text-emerald-400' : 'hover:bg-black/5 text-emerald-600'
+                  }`}
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(mem.id)}
+                  aria-label="Delete permanently"
+                  title="Delete permanently"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'hover:bg-rose-950/50 text-rose-400'
+                      : 'hover:bg-rose-50 text-rose-600'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onTogglePin(mem.id)}
+                  aria-label={mem.pinned ? 'Unpin memory' : 'Pin memory'}
+                  title={mem.pinned ? 'Unpin' : 'Pin to top'}
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    mem.pinned
+                      ? 'text-amber-500'
+                      : darkMode
+                      ? 'hover:bg-zinc-800 text-zinc-400'
+                      : 'hover:bg-black/5 text-zinc-500'
+                  }`}
+                >
+                  <Pin className={`w-3.5 h-3.5 ${mem.pinned ? 'fill-current' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onShare(mem)}
+                  aria-label="Collaborate or share"
+                  title="Share / Collaborate"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-black/5 text-zinc-500'
+                  }`}
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onArchive(mem.id)}
+                  aria-label={mem.archived ? 'Unarchive note' : 'Archive note'}
+                  title={mem.archived ? 'Unarchive' : 'Archive'}
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-black/5 text-zinc-500'
+                  }`}
+                >
+                  {mem.archived ? (
+                    <ArchiveRestore className="w-3.5 h-3.5" />
+                  ) : (
+                    <Archive className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onEdit(mem)}
+                  aria-label="Edit memory"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode ? 'hover:bg-zinc-800 text-zinc-400' : 'hover:bg-black/5 text-zinc-500'
+                  }`}
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDelete(mem.id)}
+                  aria-label="Move to bin"
+                  title="Move to Bin"
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    darkMode
+                      ? 'hover:bg-rose-950/50 text-zinc-400 hover:text-rose-400'
+                      : 'hover:bg-rose-50 text-zinc-500 hover:text-rose-600'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
           </div>
         </div>
 
