@@ -16,10 +16,14 @@ import {
   Copy,
   Check,
   UserPlus,
-  Plus
+  Plus,
+  LogIn,
+  LogOut
 } from 'lucide-react';
 import MemoryCard, { CARD_TINTS } from './components/MemoryCard.jsx';
 import CallModal from './components/CallModal.jsx';
+import AuthModal from './components/AuthModal.jsx';
+import { supabase, isSupabaseConfigured, rowToMemory, memoryToRow } from './utils/supabase.js';
 import {
   CATEGORIES,
   MEAL_TYPES,
@@ -34,6 +38,24 @@ import {
 
 const THEME_KEY = 'bol_theme_v1';
 const LABELS_KEY = 'bol_custom_labels_v1';
+const GUEST_KEY = 'bol_guest_memories_v1';
+
+const readGuest = () => {
+  try {
+    const raw = localStorage.getItem(GUEST_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+const writeGuest = (list) => {
+  try {
+    localStorage.setItem(GUEST_KEY, JSON.stringify(list));
+  } catch {
+    // Ignore
+  }
+};
 
 const CLIENT_ID = (() => {
   try {
@@ -91,6 +113,8 @@ export default function App() {
   const [newLabelName, setNewLabelName] = useState('');
   const [addingLabel, setAddingLabel] = useState(false);
 
+  const [user, setUser] = useState(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
   const [serverMode, setServerMode] = useState('local-parser (no external AI, no keys)');
@@ -142,7 +166,31 @@ export default function App() {
     Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
 
   useEffect(() => {
-    async function loadInitial() {
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data }) => {
+      setUser(data?.session?.user || null);
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      setUser(session?.user || null);
+    });
+    return () => sub?.subscription?.unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    async function loadMemories() {
+      setLoading(true);
+      if (supabase && user) {
+        const { data, error } = await supabase
+          .from('memories')
+          .select('*')
+          .order('recorded_at', { ascending: false });
+        if (!error && Array.isArray(data)) {
+          setMemories(data.map(rowToMemory));
+          setServerMode('cloud-sync (Supabase)');
+          setLoading(false);
+          return;
+        }
+      }
       try {
         const [memRes, healthRes] = await Promise.all([
           api('/api/memories'),
@@ -151,19 +199,22 @@ export default function App() {
         if (memRes.ok) {
           const data = await memRes.json();
           setMemories(Array.isArray(data.memories) ? data.memories : []);
-        }
-        if (healthRes.ok) {
-          const info = await healthRes.json();
-          if (info.aiMode) setServerMode(info.aiMode);
+          if (healthRes.ok) {
+            const info = await healthRes.json();
+            if (info.aiMode) setServerMode(info.aiMode);
+          }
+          setLoading(false);
+          return;
         }
       } catch {
-        setSpeechError('Could not reach backend API. Check that the server is running.');
-      } finally {
-        setLoading(false);
+        // Static hosting fallback (Vercel / Cloudflare without Express)
       }
+      setMemories(readGuest());
+      setServerMode(isSupabaseConfigured ? 'local-browser (sign in to sync)' : 'local-parser (no keys)');
+      setLoading(false);
     }
-    loadInitial();
-  }, []);
+    loadMemories();
+  }, [user]);
 
   useEffect(() => {
     try {
@@ -227,20 +278,35 @@ export default function App() {
       collaborators: []
     }));
 
-    try {
-      const res = await api('/api/memories', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items: parsedItems })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setMemories((prev) => [...data.created, ...prev]);
-      } else {
+    if (supabase && user) {
+      const rows = parsedItems.map((m) => memoryToRow(m, user.id));
+      const { error } = await supabase.from('memories').insert(rows);
+      if (!error) {
         setMemories((prev) => [...parsedItems, ...prev]);
       }
-    } catch {
-      setMemories((prev) => [...parsedItems, ...prev]);
+    } else {
+      let savedViaApi = false;
+      try {
+        const res = await api('/api/memories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: parsedItems })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setMemories((prev) => [...data.created, ...prev]);
+          savedViaApi = true;
+        }
+      } catch {
+        // Fallback to browser storage
+      }
+      if (!savedViaApi) {
+        setMemories((prev) => {
+          const next = [...parsedItems, ...prev];
+          writeGuest(next);
+          return next;
+        });
+      }
     }
 
     setStatus('Saved');
@@ -440,7 +506,23 @@ export default function App() {
   }
 
   async function patchMemory(id, updates) {
-    setMemories((prev) => prev.map((m) => (m.id === id ? { ...m, ...updates } : m)));
+    let updatedObj = null;
+    setMemories((prev) => {
+      const next = prev.map((m) => {
+        if (m.id === id) {
+          updatedObj = { ...m, ...updates };
+          return updatedObj;
+        }
+        return m;
+      });
+      if (!user) writeGuest(next);
+      return next;
+    });
+    if (supabase && user && updatedObj) {
+      const row = memoryToRow(updatedObj, user.id);
+      await supabase.from('memories').update(row).eq('id', id).eq('user_id', user.id);
+      return;
+    }
     try {
       await api(`/api/memories/${id}`, {
         method: 'PATCH',
@@ -532,7 +614,15 @@ export default function App() {
       return;
     }
 
-    setMemories((prev) => prev.filter((m) => m.id !== id));
+    setMemories((prev) => {
+      const next = prev.filter((m) => m.id !== id);
+      if (!user) writeGuest(next);
+      return next;
+    });
+    if (supabase && user) {
+      await supabase.from('memories').delete().eq('id', id).eq('user_id', user.id);
+      return;
+    }
     try {
       await api(`/api/memories/${id}`, { method: 'DELETE' });
     } catch {
@@ -563,11 +653,21 @@ export default function App() {
   async function clearAllMemories() {
     setMemories([]);
     setConfirmClearAll(false);
+    if (!user) writeGuest([]);
+    if (supabase && user) {
+      await supabase.from('memories').delete().eq('user_id', user.id);
+      return;
+    }
     try {
       await api('/api/memories', { method: 'DELETE' });
     } catch {
       // Ignore
     }
+  }
+
+  async function handleSignOut() {
+    if (supabase) await supabase.auth.signOut();
+    setUser(null);
   }
 
   const todayStr = toISODate(new Date());
@@ -819,6 +919,39 @@ export default function App() {
         </div>
 
         <div className={`pt-4 border-t space-y-2.5 ${divider}`}>
+          {isSupabaseConfigured && (
+            user ? (
+              <div className="flex items-center justify-between gap-2">
+                <span className={`text-[11px] truncate ${muted}`} title={user.email}>
+                  {user.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  className={`inline-flex items-center gap-1 text-[11px] font-medium hover:text-rose-500 shrink-0 cursor-pointer ${muted}`}
+                >
+                  <LogOut className="w-3 h-3" />
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthModalOpen(true);
+                  if (onSelect) onSelect();
+                }}
+                className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                  darkMode
+                    ? 'bg-zinc-800 hover:bg-zinc-700 text-white'
+                    : 'bg-white hover:bg-zinc-50 text-zinc-900 border border-[#E6E4DD]'
+                }`}
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                Sign in to sync
+              </button>
+            )
+          )}
           <p className={`text-[11px] leading-relaxed ${muted}`}>
             No background listening. Mode: <span className="font-mono-custom">{serverMode}</span>.
           </p>
@@ -1441,6 +1574,14 @@ export default function App() {
         isMuted={callMuted}
         onToggleMute={toggleCallMute}
         onHangUp={hangUpCallMode}
+      />
+
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        darkMode={darkMode}
+        cardSurface={cardSurface}
+        muted={muted}
       />
 
       {sharingMemory && (
