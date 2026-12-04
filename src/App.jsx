@@ -100,6 +100,8 @@ export default function App() {
   const [categoryFilter, setCategoryFilter] = useState('All');
   const [dateFilter, setDateFilter] = useState('all');
   const [customDate, setCustomDate] = useState('');
+  const [taskStatusFilter, setTaskStatusFilter] = useState('all'); // all | pending | done
+  const [sortBy, setSortBy] = useState('newest'); // newest | eventDate | priority
   const [searchQuery, setSearchQuery] = useState('');
 
   const [selectedLanguage, setSelectedLanguage] = useState('en-IN');
@@ -589,6 +591,11 @@ export default function App() {
       if (dateFilter === 'tomorrow' && m.eventDate !== tomorrowStr) return false;
       if (dateFilter === 'custom' && customDate && m.eventDate !== customDate) return false;
 
+      if (activeTab === 'tasks') {
+        if (taskStatusFilter === 'pending' && m.completed) return false;
+        if (taskStatusFilter === 'done' && !m.completed) return false;
+      }
+
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const collabs = Array.isArray(m.collaborators) ? m.collaborators.join(' ') : '';
@@ -598,8 +605,17 @@ export default function App() {
         if (!hay.includes(q)) return false;
       }
       return true;
+    }).sort((a, b) => {
+      if (sortBy === 'eventDate') {
+        return String(a.eventDate || '').localeCompare(String(b.eventDate || ''));
+      }
+      if (sortBy === 'priority') {
+        const rank = { high: 0, medium: 1, low: 2 };
+        return (rank[a.priority] ?? 1) - (rank[b.priority] ?? 1);
+      }
+      return String(b.recordedAt || '').localeCompare(String(a.recordedAt || ''));
     });
-  }, [memories, activeTab, categoryFilter, dateFilter, customDate, searchQuery, todayStr, tomorrowStr]);
+  }, [memories, activeTab, categoryFilter, dateFilter, customDate, taskStatusFilter, sortBy, searchQuery, todayStr, tomorrowStr]);
 
   const pinnedMemories = useMemo(
     () => filteredMemories.filter((m) => m.pinned),
@@ -616,9 +632,10 @@ export default function App() {
     const totalExpenses = active
       .filter((m) => m.category === 'Expenses & Purchases' && typeof m.amount === 'number')
       .reduce((sum, m) => sum + m.amount, 0);
-    const openTasks = active.filter(
-      (m) => m.category === 'Tasks & Reminders' && !m.completed
-    ).length;
+    const allTasks = active.filter((m) => m.category === 'Tasks & Reminders');
+    const openTasks = allTasks.filter((m) => !m.completed).length;
+    const doneTasks = allTasks.filter((m) => m.completed).length;
+    const totalTasks = allTasks.length;
     const mealCount = active.filter((m) => m.category === 'Food & Meals').length;
     const archiveCount = memories.filter((m) => m.archived && !m.trashed).length;
     const binCount = memories.filter((m) => m.trashed).length;
@@ -629,6 +646,8 @@ export default function App() {
       mealCount,
       archiveCount,
       binCount,
+      totalTasks,
+      doneTasks,
       all: active.length
     };
   }, [memories, todayStr]);
@@ -1224,6 +1243,27 @@ export default function App() {
                 />
               )}
 
+              <div
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs ${cardSurface}`}
+              >
+                <select
+                  aria-label="Sort memories"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value)}
+                  className="bg-transparent focus:outline-none cursor-pointer font-medium"
+                >
+                  <option value="newest" className={darkMode ? 'bg-zinc-900' : 'bg-white'}>
+                    Newest first
+                  </option>
+                  <option value="eventDate" className={darkMode ? 'bg-zinc-900' : 'bg-white'}>
+                    Event date
+                  </option>
+                  <option value="priority" className={darkMode ? 'bg-zinc-900' : 'bg-white'}>
+                    Priority (High first)
+                  </option>
+                </select>
+              </div>
+
               {activeTab === 'bin' && filteredMemories.length > 0 && (
                 <button
                   type="button"
@@ -1234,6 +1274,56 @@ export default function App() {
                 </button>
               )}
             </div>
+
+            {activeTab === 'tasks' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div className={`rounded-xl border px-3.5 py-2.5 ${cardSurface}`}>
+                    <p className={`text-[11px] font-medium ${muted}`}>Total</p>
+                    <p className="font-mono-custom text-lg font-bold mt-0.5">{counts.totalTasks}</p>
+                  </div>
+                  <div className={`rounded-xl border px-3.5 py-2.5 ${cardSurface}`}>
+                    <p className="text-[11px] font-medium text-amber-500">Pending</p>
+                    <p className="font-mono-custom text-lg font-bold text-amber-500 mt-0.5">
+                      {counts.openTasks}
+                    </p>
+                  </div>
+                  <div className={`rounded-xl border px-3.5 py-2.5 ${cardSurface}`}>
+                    <p className="text-[11px] font-medium text-emerald-500">Done</p>
+                    <p className="font-mono-custom text-lg font-bold text-emerald-500 mt-0.5">
+                      {counts.doneTasks}
+                    </p>
+                  </div>
+                </div>
+
+                <div
+                  className={`inline-flex rounded-xl p-1 border ${
+                    darkMode ? 'bg-[#18181B] border-[#27272A]' : 'bg-[#F0EFE9] border-[#E5E3DC]'
+                  }`}
+                >
+                  {[
+                    { id: 'all', label: 'All' },
+                    { id: 'pending', label: 'Pending' },
+                    { id: 'done', label: 'Done' }
+                  ].map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => setTaskStatusFilter(st.id)}
+                      className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                        taskStatusFilter === st.id
+                          ? darkMode
+                            ? 'bg-zinc-700 text-white'
+                            : 'bg-white text-zinc-900 shadow-sm'
+                          : muted
+                      }`}
+                    >
+                      {st.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {loading ? (
               <div className={`rounded-2xl border p-12 text-center ${cardSurface}`}>
@@ -1575,6 +1665,25 @@ export default function App() {
                         darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
                       }`}
                     />
+                  </div>
+                )}
+
+                {editingMemory.category === 'Tasks & Reminders' && (
+                  <div>
+                    <label className={`block text-xs font-medium mb-1 ${muted}`}>Priority</label>
+                    <select
+                      value={editingMemory.priority || 'medium'}
+                      onChange={(e) =>
+                        setEditingMemory({ ...editingMemory, priority: e.target.value })
+                      }
+                      className={`w-full rounded-xl border px-3 py-2 text-sm ${
+                        darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
+                      }`}
+                    >
+                      <option value="high">High</option>
+                      <option value="medium">Medium</option>
+                      <option value="low">Low</option>
+                    </select>
                   </div>
                 )}
 

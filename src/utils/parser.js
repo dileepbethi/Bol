@@ -253,6 +253,18 @@ export function parseSingleClause(rawText, languageMode) {
     if (!eventTime) eventTime = mealType;
   }
 
+  let priority = 'medium';
+  if (
+    /\b(urgent|asap|important|immediately|critical|must|deadline|doctor|hospital|electricity bill|current bill|exam|mukhyam|ventane)\b/i.test(
+      lower
+    ) ||
+    /ముఖ్యం|వెంటనే|అత్యవసరం/.test(text)
+  ) {
+    priority = 'high';
+  } else if (/\b(later|someday|whenever|maybe|optional|free time|tarvata)\b/i.test(lower)) {
+    priority = 'low';
+  }
+
   const needsReview = bestScore < 3;
   const description = text.charAt(0).toUpperCase() + text.slice(1);
 
@@ -268,6 +280,7 @@ export function parseSingleClause(rawText, languageMode) {
     recordedAt,
     language: languageMode,
     completed: false,
+    priority,
     needsReview
   };
 }

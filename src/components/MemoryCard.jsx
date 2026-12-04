@@ -233,6 +233,27 @@ export default function MemoryCard({
           </div>
         </div>
 
+        {mem.category === 'Tasks & Reminders' && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span
+              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide ${
+                mem.priority === 'high'
+                  ? 'bg-rose-500/15 text-rose-500'
+                  : mem.priority === 'low'
+                  ? darkMode
+                    ? 'bg-zinc-800 text-zinc-400'
+                    : 'bg-zinc-100 text-zinc-600'
+                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+              }`}
+            >
+              {mem.priority || 'medium'}
+            </span>
+            <span className={`text-[11px] ${muted}`}>
+              {mem.completed ? 'Done' : 'Pending'}
+            </span>
+          </div>
+        )}
+
         {mem.needsReview && (
           <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
             <AlertTriangle className="w-3 h-3" />

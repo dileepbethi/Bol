@@ -24,7 +24,8 @@ const FIELDS = [
   'archived',
   'trashed',
   'color',
-  'collaborators'
+  'collaborators',
+  'priority'
 ];
 
 app.use(express.json({ limit: '100kb' }));
