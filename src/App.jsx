@@ -23,6 +23,7 @@ import {
 import MemoryCard, { CARD_TINTS } from './components/MemoryCard.jsx';
 import CallModal from './components/CallModal.jsx';
 import AuthModal from './components/AuthModal.jsx';
+import { getGroqKey, setGroqKey, transcribeWithGroq } from './utils/whisper.js';
 import { supabase, isSupabaseConfigured, rowToMemory, memoryToRow } from './utils/supabase.js';
 import {
   CATEGORIES,
@@ -117,6 +118,9 @@ export default function App() {
 
   const [user, setUser] = useState(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [groqKeyInput, setGroqKeyInput] = useState(getGroqKey);
+  const [activeGroqKey, setActiveGroqKey] = useState(getGroqKey);
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
   // 'cloud' (Supabase) | 'server' (Express files) | 'browser' (localStorage). Set once in loadMemories.
@@ -155,6 +159,10 @@ export default function App() {
   const [confirmClearAll, setConfirmClearAll] = useState(false);
 
   const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const audioStreamRef = useRef(null);
+  const audioChunksRef = useRef([]);
+  const analyserTimerRef = useRef(null);
   const finalBufferRef = useRef('');
   const interimBufferRef = useRef('');
   const callModeRef = useRef(false);
@@ -338,14 +346,136 @@ export default function App() {
     }, 2000);
   }
 
+  function stopAudioCapture(discard = false) {
+    if (analyserTimerRef.current) {
+      clearInterval(analyserTimerRef.current);
+      analyserTimerRef.current = null;
+    }
+    const mr = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (mr && mr.state !== 'inactive') {
+      if (discard) mr.onstop = null;
+      try {
+        mr.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    if (audioStreamRef.current) {
+      audioStreamRef.current.getTracks().forEach((t) => t.stop());
+      audioStreamRef.current = null;
+    }
+  }
+
+  async function startWhisperSession(isCall) {
+    setSpeechError('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setSpeechError('Microphone recording is not supported in this browser.');
+      if (isCall) setCallModeOpen(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioStreamRef.current = stream;
+      audioChunksRef.current = [];
+
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+      recorder.onstop = async () => {
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+        if (audioStreamRef.current) {
+          audioStreamRef.current.getTracks().forEach((t) => t.stop());
+          audioStreamRef.current = null;
+        }
+        if (analyserTimerRef.current) {
+          clearInterval(analyserTimerRef.current);
+          analyserTimerRef.current = null;
+        }
+        setHearing(false);
+        if (!chunks.length) {
+          setStatus('Idle');
+          return;
+        }
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        setStatus('Processing');
+        try {
+          const text = await transcribeWithGroq(blob, activeGroqKey, selectedLanguage);
+          if (text) {
+            await processAndSaveText(text);
+          } else {
+            setSpeechError('No speech detected in recording.');
+            setStatus('Idle');
+          }
+        } catch (err) {
+          setSpeechError(err.message || 'Whisper transcription failed.');
+          setStatus('Idle');
+        }
+      };
+
+      // Real audio level meter for waveform bars
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          analyserTimerRef.current = setInterval(() => {
+            analyser.getByteFrequencyData(data);
+            const avg = data.reduce((a, b) => a + b, 0) / data.length;
+            setHearing(avg > 6);
+          }, 120);
+        }
+      } catch {
+        setHearing(true);
+      }
+
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setStatus('Listening');
+      setLiveTranscript('');
+      playActivationBeep();
+    } catch (err) {
+      setSpeechError(
+        err?.name === 'NotAllowedError'
+          ? 'Microphone permission denied. Allow microphone access in browser settings.'
+          : 'Could not access microphone.'
+      );
+      setStatus('Idle');
+      if (isCall) setCallModeOpen(false);
+    }
+  }
+
   function startSpeechSession(isCall, preserveBuffer = false) {
+    if (activeGroqKey) {
+      startWhisperSession(isCall);
+      return;
+    }
+
     setSpeechError('');
     if (!speechSupported) {
       setSpeechError(
-        'Browser speech recognition is unavailable here. Use Google Chrome or Microsoft Edge, or type a note below.'
+        'Browser speech recognition is unavailable here. Use Google Chrome, add a free Groq Whisper key, or type below.'
       );
       if (isCall) setCallModeOpen(false);
       return;
+    }
+
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.abort();
+      } catch {
+        // Ignore
+      }
+      recognitionRef.current = null;
     }
 
     try {
@@ -360,7 +490,6 @@ export default function App() {
       if (!preserveBuffer) {
         finalBufferRef.current = '';
         setLiveTranscript('');
-        playActivationBeep();
       }
       interimBufferRef.current = '';
       setStatus('Listening');
@@ -396,19 +525,21 @@ export default function App() {
 
       recognition.onerror = (event) => {
         const errCode = event.error || 'unknown';
-        if (callModeRef.current && ['network', 'audio-capture'].includes(errCode)) {
+        if (callModeRef.current && ['network', 'audio-capture', 'service-not-allowed'].includes(errCode)) {
           errorStreakRef.current += 1;
         }
         if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
           setSpeechError(
-            'Microphone access was denied. Enable permissions in Chrome/Edge or type below.'
+            'Microphone access blocked. Allow mic permission in Chrome, or add a free Groq Whisper key.'
           );
           callModeRef.current = false;
           setCallModeOpen(false);
         } else if (errCode === 'language-not-supported') {
-          setSpeechError('Telugu speech model unavailable here. Switch to EN or type below.');
+          setSpeechError('Telugu speech model unavailable here. Switch to EN or add a free Groq key.');
         } else if (errCode === 'no-speech' && !callModeRef.current) {
-          setSpeechError('No speech detected. Tap record and try speaking again.');
+          setSpeechError('No speech detected. Tap the mic and speak clearly.');
+        } else if (errCode === 'network') {
+          setSpeechError('Browser speech needs Google Chrome with internet (blocked on Brave/Edge).');
         } else if (errCode !== 'aborted' && !callModeRef.current) {
           setSpeechError(`Speech error (${errCode}). You can also type directly.`);
         }
@@ -419,9 +550,9 @@ export default function App() {
         setHearing(false);
         if (callModeRef.current && !callMutedRef.current) {
           if (errorStreakRef.current >= 3) {
-            setSpeechError('The voice service is not responding. Check your internet and try again.');
+            setSpeechError('Voice service is not responding. Use Chrome or add a free Groq Whisper key.');
             errorStreakRef.current = 0;
-            hangUpCallMode(); // saves whatever was captured
+            hangUpCallMode();
             return;
           }
           if (interimBufferRef.current) {
@@ -432,7 +563,9 @@ export default function App() {
             ).trim();
             interimBufferRef.current = '';
           }
-          const wait = errorStreakRef.current ? Math.min(1000 * 2 ** errorStreakRef.current, 8000) : 0;
+          const wait = errorStreakRef.current
+            ? Math.min(1000 * 2 ** errorStreakRef.current, 8000)
+            : 250;
           setTimeout(() => {
             if (callModeRef.current && !callMutedRef.current) startSpeechSession(true, true);
           }, wait);
@@ -456,6 +589,7 @@ export default function App() {
 
       recognitionRef.current = recognition;
       recognition.start();
+      if (!preserveBuffer) playActivationBeep();
     } catch {
       setSpeechError('Unable to start microphone capture.');
       setStatus('Idle');
@@ -464,9 +598,13 @@ export default function App() {
   }
 
   function handleRecordClick() {
-    if (status === 'Listening' && recognitionRef.current) {
+    if (status === 'Listening') {
       callModeRef.current = false;
-      recognitionRef.current.stop();
+      if (activeGroqKey && mediaRecorderRef.current) {
+        stopAudioCapture(false);
+      } else if (recognitionRef.current) {
+        recognitionRef.current.stop();
+      }
       return;
     }
     callModeRef.current = false;
@@ -483,6 +621,19 @@ export default function App() {
   }
 
   function toggleCallMute() {
+    if (activeGroqKey && mediaRecorderRef.current) {
+      if (callMuted) {
+        callMutedRef.current = false;
+        setCallMuted(false);
+        if (mediaRecorderRef.current.state === 'paused') mediaRecorderRef.current.resume();
+      } else {
+        callMutedRef.current = true;
+        setCallMuted(true);
+        if (mediaRecorderRef.current.state === 'recording') mediaRecorderRef.current.pause();
+      }
+      return;
+    }
+
     if (callMuted) {
       callMutedRef.current = false;
       setCallMuted(false);
@@ -511,18 +662,25 @@ export default function App() {
   function hangUpCallMode() {
     callModeRef.current = false;
     callMutedRef.current = false;
+    setCallModeOpen(false);
+    setCallMuted(false);
+
+    if (activeGroqKey && mediaRecorderRef.current) {
+      stopAudioCapture(false);
+      return;
+    }
+
     const captured = (finalBufferRef.current + ' ' + interimBufferRef.current).trim();
     finalBufferRef.current = '';
     interimBufferRef.current = '';
     if (recognitionRef.current) {
       try {
+        recognitionRef.current.onend = null;
         recognitionRef.current.stop();
       } catch {
         // Ignore
       }
     }
-    setCallModeOpen(false);
-    setCallMuted(false);
     if (captured) {
       processAndSaveText(captured);
     } else {
@@ -986,6 +1144,13 @@ export default function App() {
               </button>
             )
           )}
+          <button
+            type="button"
+            onClick={() => setVoiceModalOpen(true)}
+            className={`text-[11px] font-medium underline hover:opacity-80 cursor-pointer ${muted}`}
+          >
+            Voice: {activeGroqKey ? 'Groq Whisper AI (Free)' : 'Browser Speech (Chrome)'}
+          </button>
           <p className={`text-[11px] leading-relaxed ${muted}`}>
             No background listening. Mode: <span className="font-mono-custom">{serverMode}</span>.
           </p>
@@ -1184,7 +1349,7 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shrink-0 transition-colors cursor-pointer"
                 >
                   <Phone className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Call Bol</span>
+                  <span>Call Bol</span>
                 </button>
 
                 {status === 'Listening' && !callModeOpen ? (
@@ -1544,7 +1709,7 @@ export default function App() {
                     <p className={`text-[11px] font-semibold uppercase tracking-wider ${muted}`}>
                       Pinned
                     </p>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="columns-1 sm:columns-2 gap-3.5 space-y-3.5">
                       {pinnedMemories.map((mem) => (
                         <MemoryCard
                           key={mem.id}
@@ -1574,7 +1739,7 @@ export default function App() {
                         Others
                       </p>
                     )}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="columns-1 sm:columns-2 gap-3.5 space-y-3.5">
                       {unpinnedMemories.map((mem) => (
                         <MemoryCard
                           key={mem.id}
@@ -1607,6 +1772,8 @@ export default function App() {
         liveTranscript={liveTranscript}
         isMuted={callMuted}
         hearing={hearing}
+        errorText={speechError}
+        usingWhisper={Boolean(activeGroqKey)}
         onToggleMute={toggleCallMute}
         onHangUp={hangUpCallMode}
       />
@@ -1908,6 +2075,88 @@ export default function App() {
           </form>
         </div>
       )}
+
+      {voiceModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Voice Engine Settings"
+          className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              setGroqKey(groqKeyInput);
+              setActiveGroqKey(groqKeyInput.trim());
+              setVoiceModalOpen(false);
+            }}
+            className={`w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border p-6 space-y-4 shadow-xl ${cardSurface}`}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">Voice Engine (Tenglish Accuracy)</h2>
+              <button
+                type="button"
+                onClick={() => setVoiceModalOpen(false)}
+                aria-label="Close"
+                className={`p-1 rounded-lg ${muted} cursor-pointer`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className={`text-xs leading-relaxed ${muted}`}>
+              Browser Web Speech API only listens to one language at a time. For accurate{' '}
+              <strong>English + Telugu + Tenglish</strong> voice recognition, paste a free{' '}
+              <a
+                href="https://console.groq.com/keys"
+                target="_blank"
+                rel="noreferrer"
+                className="underline font-medium"
+              >
+                Groq API key
+              </a>{' '}
+              (₹0, no card needed). Leave empty to use built-in browser speech.
+            </p>
+            <div>
+              <label htmlFor="groq-key-input" className={`block text-xs font-medium mb-1 ${muted}`}>
+                Optional Groq Key (stored only in this browser)
+              </label>
+              <input
+                id="groq-key-input"
+                type="password"
+                value={groqKeyInput}
+                onChange={(e) => setGroqKeyInput(e.target.value)}
+                placeholder="gsk_..."
+                className={`w-full rounded-xl border px-3 py-2 text-sm focus:outline-none ${
+                  darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-[#FAF9F6] border-[#E6E4DD]'
+                }`}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setGroqKeyInput('');
+                  setGroqKey('');
+                  setActiveGroqKey('');
+                  setVoiceModalOpen(false);
+                }}
+                className={`px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${muted}`}
+              >
+                Use Browser Speech
+              </button>
+              <button
+                type="submit"
+                className={`px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
+                  darkMode ? 'bg-zinc-100 text-zinc-900' : 'bg-zinc-900 text-white'
+                }`}
+              >
+                Save Voice Engine
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
     </div>
   );
 }

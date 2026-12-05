@@ -2,7 +2,7 @@
 
 Voice-first personal memory app for **India Runs on Voice (Scaler × Wispr Flow)**, theme: Everyday access for all.
 Team: B. Dileep Kumar, B. Deepika, CH. Chakridar Reddy.
-Live demo: https://bol-mu.vercel.app
+Live demo: https://bol-lky4.onrender.com
 
 ## Run it (no keys needed)
 

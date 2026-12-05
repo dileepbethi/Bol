@@ -71,7 +71,8 @@ export default function MemoryCard({
 
   return (
     <article
-      className={`group rounded-2xl border p-4 flex flex-col justify-between gap-3 transition-colors ${surface}`}
+      onClick={(e) => { if (!e.target.closest("button,select,input,textarea")) onEdit(mem); }}
+      className={`group rounded-2xl border p-4 flex flex-col justify-between gap-3 transition-all cursor-pointer hover:shadow-sm ${surface}`}
     >
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
@@ -255,9 +256,18 @@ export default function MemoryCard({
         )}
 
         {mem.needsReview && (
-          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
-            <AlertTriangle className="w-3 h-3" />
-            Check category
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-500/15 text-amber-600 dark:text-amber-400">
+              <AlertTriangle className="w-3 h-3" />
+              Check category
+            </span>
+            <button
+              type="button"
+              onClick={() => onChangeCategory(mem.id, mem.category)}
+              className="text-[11px] font-medium underline hover:opacity-80 cursor-pointer"
+            >
+              Looks right
+            </button>
           </div>
         )}
 
