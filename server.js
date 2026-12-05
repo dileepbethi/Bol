@@ -28,7 +28,18 @@ const FIELDS = [
   'priority'
 ];
 
+const STORAGE_MODE = process.env.STORAGE_MODE || 'server';
+const MAX_DESC = 2000;
+const MAX_NOTES_PER_CLIENT = 1000;
+const MAX_CLIENT_FILES = 2000;
+
 app.use(express.json({ limit: '100kb' }));
+
+// Public deployments with an ephemeral disk (e.g. Render free) set STORAGE_MODE=browser:
+// the app then falls back to browser storage / Supabase and never touches the disk.
+if (STORAGE_MODE === 'browser') {
+  app.use('/api/memories', (req, res) => res.status(404).json({ error: 'Server storage is off here' }));
+}
 
 // One file per browser (x-client-id). This separates visitors; it is not authentication.
 const fileFor = (req) => {
@@ -47,7 +58,14 @@ const write = (file, list) => {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(list, null, 2), 'utf8');
 };
-const clean = (obj) => Object.fromEntries(Object.entries(obj || {}).filter(([k]) => FIELDS.includes(k)));
+const clean = (obj) => {
+  const out = Object.fromEntries(Object.entries(obj || {}).filter(([k]) => FIELDS.includes(k)));
+  if (typeof out.description === 'string') out.description = out.description.slice(0, MAX_DESC);
+  if (typeof out.transcript === 'string') out.transcript = out.transcript.slice(0, MAX_DESC);
+  if (typeof out.title === 'string') out.title = out.title.slice(0, 200);
+  if ('amount' in out && out.amount !== null && !Number.isFinite(Number(out.amount))) out.amount = null;
+  return out;
+};
 
 app.get('/api/health', (req, res) => res.json({ ok: true, aiMode: 'local-parser (no external AI, no keys)' }));
 
@@ -63,7 +81,15 @@ app.post('/api/memories', (req, res) => {
     }));
   if (valid.length === 0) return res.status(400).json({ error: 'No valid memory items provided' });
   const file = fileFor(req);
-  write(file, [...valid, ...read(file)]);
+  const existing = read(file);
+  if (!fs.existsSync(file)) {
+    const files = fs.existsSync(DATA_DIR) ? fs.readdirSync(DATA_DIR).length : 0;
+    if (files >= MAX_CLIENT_FILES) return res.status(503).json({ error: 'Storage is full' });
+  }
+  if (existing.length + valid.length > MAX_NOTES_PER_CLIENT) {
+    return res.status(413).json({ error: 'Too many notes for this browser' });
+  }
+  write(file, [...valid, ...existing]);
   res.status(201).json({ created: valid });
 });
 

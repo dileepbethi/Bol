@@ -95,7 +95,9 @@ const SAMPLE_PHRASES = [
 export default function App() {
   const [darkMode, setDarkMode] = useState(() => {
     try {
-      return localStorage.getItem(THEME_KEY) === 'dark';
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved) return saved === 'dark';
+      return window.matchMedia?.('(prefers-color-scheme: dark)').matches || false;
     } catch {
       return false;
     }
@@ -117,6 +119,8 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [memories, setMemories] = useState([]);
   const [loading, setLoading] = useState(true);
+  // 'cloud' (Supabase) | 'server' (Express files) | 'browser' (localStorage). Set once in loadMemories.
+  const [storageMode, setStorageMode] = useState('browser');
   const [serverMode, setServerMode] = useState('local-parser (no external AI, no keys)');
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -155,6 +159,8 @@ export default function App() {
   const interimBufferRef = useRef('');
   const callModeRef = useRef(false);
   const callMutedRef = useRef(false);
+  const errorStreakRef = useRef(0);
+  const [hearing, setHearing] = useState(false);
 
   const allCategories = useMemo(
     () => [...CATEGORIES, ...customLabels],
@@ -186,6 +192,7 @@ export default function App() {
           .order('recorded_at', { ascending: false });
         if (!error && Array.isArray(data)) {
           setMemories(data.map(rowToMemory));
+          setStorageMode('cloud');
           setServerMode('cloud-sync (Supabase)');
           setLoading(false);
           return;
@@ -199,6 +206,7 @@ export default function App() {
         if (memRes.ok) {
           const data = await memRes.json();
           setMemories(Array.isArray(data.memories) ? data.memories : []);
+          setStorageMode('server');
           if (healthRes.ok) {
             const info = await healthRes.json();
             if (info.aiMode) setServerMode(info.aiMode);
@@ -210,13 +218,20 @@ export default function App() {
         // Static hosting fallback (Vercel / Cloudflare without Express)
       }
       setMemories(readGuest());
+      setStorageMode('browser');
       setServerMode(isSupabaseConfigured ? 'local-browser (sign in to sync)' : 'local-parser (no keys)');
       setLoading(false);
     }
     loadMemories();
   }, [user]);
 
+  // The browser copy is written only when the browser is the real storage.
   useEffect(() => {
+    if (!loading && storageMode === 'browser') writeGuest(memories);
+  }, [memories, storageMode, loading]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
     try {
       localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
     } catch {
@@ -278,37 +293,44 @@ export default function App() {
       collaborators: []
     }));
 
-    if (supabase && user) {
+    let saved = false;
+    if (storageMode === 'cloud') {
       const rows = parsedItems.map((m) => memoryToRow(m, user.id));
       const { error } = await supabase.from('memories').insert(rows);
       if (!error) {
         setMemories((prev) => [...parsedItems, ...prev]);
+        saved = true;
+      } else {
+        setSpeechError('Could not save to your account: ' + error.message);
       }
     } else {
-      let savedViaApi = false;
-      try {
-        const res = await api('/api/memories', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ items: parsedItems })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          setMemories((prev) => [...data.created, ...prev]);
-          savedViaApi = true;
+      if (storageMode === 'server') {
+        try {
+          const res = await api('/api/memories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ items: parsedItems })
+          });
+          if (res.ok) {
+            const data = await res.json();
+            setMemories((prev) => [...data.created, ...prev]);
+            saved = true;
+          }
+        } catch {
+          // fall through to browser storage
         }
-      } catch {
-        // Fallback to browser storage
       }
-      if (!savedViaApi) {
-        setMemories((prev) => {
-          const next = [...parsedItems, ...prev];
-          writeGuest(next);
-          return next;
-        });
+      if (!saved) {
+        // Browser mode (or server unreachable): the browser effect persists it.
+        setMemories((prev) => [...parsedItems, ...prev]);
+        saved = true;
       }
     }
 
+    if (!saved) {
+      setStatus('Idle');
+      return;
+    }
     setStatus('Saved');
     setLiveTranscript('');
     setTimeout(() => {
@@ -344,6 +366,8 @@ export default function App() {
       setStatus('Listening');
 
       recognition.onresult = (event) => {
+        errorStreakRef.current = 0;
+        setHearing(true);
         let newFinal = '';
         let currentInterim = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -367,8 +391,14 @@ export default function App() {
         setLiveTranscript((finalBufferRef.current + ' ' + interimBufferRef.current).trim());
       };
 
+      recognition.onspeechstart = () => setHearing(true);
+      recognition.onspeechend = () => setHearing(false);
+
       recognition.onerror = (event) => {
         const errCode = event.error || 'unknown';
+        if (callModeRef.current && ['network', 'audio-capture'].includes(errCode)) {
+          errorStreakRef.current += 1;
+        }
         if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
           setSpeechError(
             'Microphone access was denied. Enable permissions in Chrome/Edge or type below.'
@@ -386,7 +416,14 @@ export default function App() {
       };
 
       recognition.onend = () => {
+        setHearing(false);
         if (callModeRef.current && !callMutedRef.current) {
+          if (errorStreakRef.current >= 3) {
+            setSpeechError('The voice service is not responding. Check your internet and try again.');
+            errorStreakRef.current = 0;
+            hangUpCallMode(); // saves whatever was captured
+            return;
+          }
           if (interimBufferRef.current) {
             finalBufferRef.current = (
               finalBufferRef.current +
@@ -395,7 +432,10 @@ export default function App() {
             ).trim();
             interimBufferRef.current = '';
           }
-          startSpeechSession(true, true);
+          const wait = errorStreakRef.current ? Math.min(1000 * 2 ** errorStreakRef.current, 8000) : 0;
+          setTimeout(() => {
+            if (callModeRef.current && !callMutedRef.current) startSpeechSession(true, true);
+          }, wait);
           return;
         }
         if (!callModeRef.current) {
@@ -436,6 +476,7 @@ export default function App() {
   function openCallMode() {
     callModeRef.current = true;
     callMutedRef.current = false;
+    errorStreakRef.current = 0;
     setCallMuted(false);
     setCallModeOpen(true);
     startSpeechSession(true, false);
@@ -506,31 +547,30 @@ export default function App() {
   }
 
   async function patchMemory(id, updates) {
-    let updatedObj = null;
-    setMemories((prev) => {
-      const next = prev.map((m) => {
-        if (m.id === id) {
-          updatedObj = { ...m, ...updates };
-          return updatedObj;
-        }
-        return m;
-      });
-      if (!user) writeGuest(next);
-      return next;
-    });
-    if (supabase && user && updatedObj) {
-      const row = memoryToRow(updatedObj, user.id);
-      await supabase.from('memories').update(row).eq('id', id).eq('user_id', user.id);
+    const current = memories.find((m) => m.id === id);
+    if (!current) return;
+    const updated = { ...current, ...updates };
+    setMemories((prev) => prev.map((m) => (m.id === id ? updated : m)));
+
+    if (storageMode === 'cloud') {
+      const { error } = await supabase
+        .from('memories')
+        .update(memoryToRow(updated, user.id))
+        .eq('id', id)
+        .eq('user_id', user.id);
+      if (error) setSpeechError('Could not sync this change: ' + error.message);
       return;
     }
-    try {
-      await api(`/api/memories/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates)
-      });
-    } catch {
-      // Keep optimistic state
+    if (storageMode === 'server') {
+      try {
+        await api(`/api/memories/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updates)
+        });
+      } catch {
+        // Keep optimistic state
+      }
     }
   }
 
@@ -614,31 +654,26 @@ export default function App() {
       return;
     }
 
-    setMemories((prev) => {
-      const next = prev.filter((m) => m.id !== id);
-      if (!user) writeGuest(next);
-      return next;
-    });
-    if (supabase && user) {
+    setMemories((prev) => prev.filter((m) => m.id !== id));
+    if (storageMode === 'cloud') {
       await supabase.from('memories').delete().eq('id', id).eq('user_id', user.id);
-      return;
-    }
-    try {
-      await api(`/api/memories/${id}`, { method: 'DELETE' });
-    } catch {
-      // Ignore
-    }
-  }
-
-  async function emptyBin() {
-    const trashedIds = memories.filter((m) => m.trashed).map((m) => m.id);
-    setMemories((prev) => prev.filter((m) => !m.trashed));
-    for (const id of trashedIds) {
+    } else if (storageMode === 'server') {
       try {
         await api(`/api/memories/${id}`, { method: 'DELETE' });
       } catch {
         // Ignore
       }
+    }
+  }
+
+  async function emptyBin() {
+    const ids = memories.filter((m) => m.trashed).map((m) => m.id);
+    if (ids.length === 0) return;
+    setMemories((prev) => prev.filter((m) => !m.trashed));
+    if (storageMode === 'cloud') {
+      await supabase.from('memories').delete().in('id', ids).eq('user_id', user.id);
+    } else if (storageMode === 'server') {
+      await Promise.all(ids.map((id) => api(`/api/memories/${id}`, { method: 'DELETE' }).catch(() => {})));
     }
   }
 
@@ -653,15 +688,14 @@ export default function App() {
   async function clearAllMemories() {
     setMemories([]);
     setConfirmClearAll(false);
-    if (!user) writeGuest([]);
-    if (supabase && user) {
+    if (storageMode === 'cloud') {
       await supabase.from('memories').delete().eq('user_id', user.id);
-      return;
-    }
-    try {
-      await api('/api/memories', { method: 'DELETE' });
-    } catch {
-      // Ignore
+    } else if (storageMode === 'server') {
+      try {
+        await api('/api/memories', { method: 'DELETE' });
+      } catch {
+        // Ignore
+      }
     }
   }
 
@@ -999,7 +1033,7 @@ export default function App() {
       {mobileMenuOpen && (
         <div className="md:hidden fixed inset-0 z-50 flex">
           <div
-            className="fixed inset-0 bg-black/40 backdrop-blur-xs"
+            className="fixed inset-0 bg-black/40 backdrop-blur-sm"
             onClick={() => setMobileMenuOpen(false)}
           />
           <aside className={`relative z-10 w-72 max-w-[82vw] h-full border-r p-5 flex flex-col justify-between overflow-y-auto ${sidebarBg}`}>
@@ -1572,6 +1606,7 @@ export default function App() {
         isOpen={callModeOpen}
         liveTranscript={liveTranscript}
         isMuted={callMuted}
+        hearing={hearing}
         onToggleMute={toggleCallMute}
         onHangUp={hangUpCallMode}
       />
@@ -1585,7 +1620,7 @@ export default function App() {
       />
 
       {sharingMemory && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className={`w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border p-6 space-y-4 shadow-xl ${cardSurface}`}>
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold">Collaborate &amp; Share</h2>
@@ -1678,7 +1713,7 @@ export default function App() {
       )}
 
       {editingMemory && (
-        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <form
             onSubmit={saveEditedMemory}
             className={`w-full sm:max-w-md rounded-t-2xl sm:rounded-2xl border p-6 space-y-4 shadow-xl ${cardSurface}`}

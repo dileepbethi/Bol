@@ -46,7 +46,7 @@ export default function AuthModal({ isOpen, onClose, darkMode, cardSurface, mute
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className={`w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border p-6 space-y-4 shadow-xl ${cardSurface}`}>
         <div className="flex items-center justify-between">
           <div>

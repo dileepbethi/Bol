@@ -5,6 +5,7 @@ export default function CallModal({
   isOpen,
   liveTranscript,
   isMuted,
+  hearing,
   onToggleMute,
   onHangUp
 }) {
@@ -45,7 +46,7 @@ export default function CallModal({
               key={i}
               style={{ animationDelay: `${delay}s` }}
               className={`w-1.5 h-8 rounded-full ${
-                isMuted ? 'bg-zinc-700' : 'eq-bar bg-emerald-400'
+                isMuted || !hearing ? 'bg-zinc-700' : 'eq-bar bg-emerald-400'
               }`}
             />
           ))}
